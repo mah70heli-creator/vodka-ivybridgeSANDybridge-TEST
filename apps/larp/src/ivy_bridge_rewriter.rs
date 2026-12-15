@@ -944,7 +944,7 @@ fn try_in_place_avx1(ins: &Instruction) -> Option<Instruction> {
     // planner so these hot instructions need neither a code cave nor a VEH
     // round-trip. The 32-bit broadcast is a zero-control VPSHUFD; the 64-bit
     // broadcast is VMOVDDUP. Both preserve the complete XMM result.
-    if m == Mnemonic::Vpbroadcastd
+    if matches!(m, Mnemonic::Vbroadcastss | Mnemonic::Vpbroadcastd)
         && ins.op0_register().is_xmm()
         && ins.op1_kind() == OpKind::Register
     {
@@ -3236,6 +3236,7 @@ mod tests {
     #[test]
     fn in_place_128_bit_broadcasts_lower_to_avx1() {
         for (bytes, expected) in [
+            (&[0xC4, 0xE2, 0x79, 0x18, 0xC1][..], Mnemonic::Vpshufd),
             (&[0xC4, 0xE2, 0x79, 0x58, 0xC1][..], Mnemonic::Vpshufd),
             (&[0xC4, 0xE2, 0x79, 0x59, 0xC1][..], Mnemonic::Vmovddup),
         ] {
