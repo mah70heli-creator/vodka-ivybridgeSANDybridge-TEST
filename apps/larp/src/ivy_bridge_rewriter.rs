@@ -11,6 +11,34 @@ use larp_loader::{CodeSlab, LoadedImage, patch_code, register_ud2_traps};
 use larp_pe::ImageInfo;
 use std::collections::{BTreeMap, HashSet};
 
+// Declare before every helper that emits translated instructions.
+macro_rules! emit {
+    ($buf:expr, $rip:expr, $code:expr) => {
+        encode_into($buf, $rip, &Instruction::with($code))?
+    };
+    ($buf:expr, $rip:expr, $code:expr, $a:expr) => {{
+        let ins = Instruction::with1($code, $a)
+            .map_err(|e| anyhow::anyhow!("with1 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr) => {{
+        let ins = Instruction::with2($code, $a, $b)
+            .map_err(|e| anyhow::anyhow!("with2 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr) => {{
+        let ins = Instruction::with3($code, $a, $b, $c)
+            .map_err(|e| anyhow::anyhow!("with3 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
+        let ins = Instruction::with4($code, $a, $b, $c, $d)
+            .map_err(|e| anyhow::anyhow!("with4 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+}
+
+
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const SLAB_CAP: usize = 16 * 1024 * 1024;
 const MAX_TRAMPOLINE_RESERVE: usize = 4096;
@@ -1140,31 +1168,6 @@ fn emit0(buf: &mut Vec<u8>, cur_rip: &mut u64, code: Code) -> Result<()> {
     encode_into(buf, cur_rip, &Instruction::with(code))
 }
 
-macro_rules! emit {
-    ($buf:expr, $rip:expr, $code:expr) => {
-        encode_into($buf, $rip, &Instruction::with($code))?
-    };
-    ($buf:expr, $rip:expr, $code:expr, $a:expr) => {{
-        let ins = Instruction::with1($code, $a)
-            .map_err(|e| anyhow::anyhow!("with1 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr) => {{
-        let ins = Instruction::with2($code, $a, $b)
-            .map_err(|e| anyhow::anyhow!("with2 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr) => {{
-        let ins = Instruction::with3($code, $a, $b, $c)
-            .map_err(|e| anyhow::anyhow!("with3 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
-        let ins = Instruction::with4($code, $a, $b, $c, $d)
-            .map_err(|e| anyhow::anyhow!("with4 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-}
 
 // F16C conversion helpers used by near code-cave stubs. Keeping the scalar
 // conversion out of the VEH path avoids one Windows exception per conversion.
