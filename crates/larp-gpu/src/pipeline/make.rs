@@ -767,6 +767,15 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// F9 temporarily lets ordinary graphics draws proceed without waiting for their host PSOs.
+static FAST_RENDER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn toggle_fast_render() -> bool {
+    let enabled = !FAST_RENDER.fetch_xor(true, Ordering::AcqRel);
+    tracing::warn!(enabled, "VODKA fast-render hotkey (F9)");
+    enabled
+}
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
@@ -809,6 +818,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
+    // F9 skips waits only for ordinary graphics. Compute, culling, and lasting work remain mandatory.
+    let essential = p.computes() || p.lasting() || p.shaders.iter().any(|shader| shader.cull);
+    if FAST_RENDER.load(Ordering::Acquire) && !essential {
+        return None;
+    }
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
     } else if waits_for_all() {
