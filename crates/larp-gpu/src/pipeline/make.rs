@@ -52,10 +52,8 @@ const TIER_NO_DEPTH_OTHER: u8 = 3;
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadNoDepthMode {
-    /// Default on native Windows: preload previously drawn/bake/cull pipelines
-    /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
-    /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
-    /// RAM/commit headroom drops below the safety floor.
+    /// Fast default: preload only previously drawn, bake, and culling pipelines.
+    /// Unseen graphics compile on demand, reducing startup delay and memory use.
     Auto,
     /// Preload `drawn` + all `graphics_no_depth` (~73k PSOs, ~2 min startup)
     /// guarded by the 4 GiB RAM floor (`force` lowers floor to 1.5 GiB).
@@ -69,11 +67,10 @@ enum PreloadNoDepthMode {
 }
 
 fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
-        PreloadNoDepthMode::Drawn
-    } else {
-        PreloadNoDepthMode::Auto
-    };
+    // Keep startup short on every host: only previously drawn, bake, and
+    // culling pipelines are preloaded. Unseen graphics compile on demand.
+    let default = PreloadNoDepthMode::Drawn;
+    let _ = on_wine;
     let Some(raw) = val else {
         return default;
     };
@@ -767,12 +764,13 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
-/// F9 temporarily lets ordinary graphics draws proceed without waiting for their host PSOs.
-static FAST_RENDER: AtomicBool = AtomicBool::new(false);
+/// Fast startup/render mode: ordinary graphics draws never hold up the title
+/// while their host PSOs compile. Compute and culling pipelines still wait.
+static FAST_RENDER: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn toggle_fast_render() -> bool {
     let enabled = !FAST_RENDER.fetch_xor(true, Ordering::AcqRel);
-    tracing::warn!(enabled, "VODKA fast-render hotkey (F9)");
+    tracing::warn!(enabled, "VODKA fast-render mode toggled");
     enabled
 }
 
@@ -818,7 +816,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
-    // F9 skips waits only for ordinary graphics. Compute, culling, and lasting work remain mandatory.
+    // Fast render skips waits only for ordinary graphics. Compute, culling,
+    // and lasting work remain mandatory.
     let essential = p.computes() || p.lasting() || p.shaders.iter().any(|shader| shader.cull);
     if FAST_RENDER.load(Ordering::Acquire) && !essential {
         return None;
@@ -3022,7 +3021,7 @@ mod tests {
 
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
-        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
         assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
