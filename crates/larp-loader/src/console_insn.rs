@@ -765,6 +765,14 @@ fn writable_end(at: u64) -> Option<u64> {
     Some(end)
 }
 
+/// Whether the complete destination range is writable, for software-emulated
+/// instructions that store to memory. The region lookup is cached per thread.
+#[cfg(windows)]
+pub(crate) fn writable_range(at: u64, len: usize) -> bool {
+    let Some(end) = at.checked_add(len as u64) else { return false };
+    len != 0 && writable_end(at).is_some_and(|region_end| end <= region_end)
+}
+
 /// Whether the page after the one holding `rip` is readable, asked once per
 /// address and thread.
 #[cfg(windows)]
