@@ -38,6 +38,8 @@ jobs:
           rustup show
 
       - name: Compile release executable
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
         run: cargo build --locked --release -p larp
 
       - name: Run loader unit tests
@@ -47,6 +49,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: vodka-windows-x64-sandybridge-f16c
-          path: target/release/larp.exe
+          path: target/release/vodka.exe
           if-no-files-found: error
           retention-days: 14
