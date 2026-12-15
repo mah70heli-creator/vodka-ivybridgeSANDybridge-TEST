@@ -334,6 +334,9 @@ unsafe fn emulate_vcvtph2ps(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
         OpKind::Register => unsafe { read_ymm_bytes(ctx, ins.op1_register()) },
         OpKind::Memory => {
             let Some(ea) = effective_address(ctx, ins) else { return false };
+            if !crate::console_insn::readable_range(ea, source_len) {
+                return false;
+            }
             let mut bytes = [0u8; 32];
             unsafe { std::ptr::copy_nonoverlapping(ea as *const u8, bytes.as_mut_ptr(), source_len) };
             bytes
