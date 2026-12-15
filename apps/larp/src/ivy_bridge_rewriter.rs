@@ -1191,6 +1191,11 @@ unsafe extern "system" fn vodka_f16c_ps2ph(src: *const u32, dst: *mut u16, count
     }
 }
 
+fn emit_raw(buf: &mut Vec<u8>, cur_rip: &mut u64, bytes: &[u8]) {
+    buf.extend_from_slice(bytes);
+    *cur_rip += bytes.len() as u64;
+}
+
 fn emit_f16c(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
     let ph2ps = ins.mnemonic() == Mnemonic::Vcvtph2ps;
     let dst = ins.op0_register();
@@ -1216,7 +1221,7 @@ fn emit_f16c(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<
     }
     // Keep the original stack pointer in RBP, align the helper-call stack,
     // reserve Win64 shadow space plus input/output and all sixteen YMM saves.
-    buf.extend_from_slice(&[0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xE0, 0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00]);
+    emit_raw(buf, cur_rip, &[0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xE0, 0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00]);
     for i in 0..16 {
         emit!(buf, cur_rip, Code::VEX_Vmovups_ymmm256_ymm, slot(96 + (i as i64) * 32), ymm[i]);
     }
@@ -1240,18 +1245,18 @@ fn emit_f16c(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<
     }
 
     // Win64 helper ABI: RCX=source, RDX=destination, R8D=count, R9D=imm8.
-    buf.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, 0x20, 0x48, 0x8D, 0x54, 0x24, 0x40, 0x41, 0xB8]);
-    buf.extend_from_slice(&count.to_le_bytes());
-    buf.extend_from_slice(&[0x41, 0xB9]);
-    buf.extend_from_slice(&(if ph2ps { 0u32 } else { ins.immediate8() as u32 }).to_le_bytes());
+    emit_raw(buf, cur_rip, &[0x48, 0x8D, 0x4C, 0x24, 0x20, 0x48, 0x8D, 0x54, 0x24, 0x40, 0x41, 0xB8]);
+    emit_raw(buf, cur_rip, &count.to_le_bytes());
+    emit_raw(buf, cur_rip, &[0x41, 0xB9]);
+    emit_raw(buf, cur_rip, &(if ph2ps { 0u32 } else { ins.immediate8() as u32 }).to_le_bytes());
     let target = if ph2ps {
         vodka_f16c_ph2ps as *const () as usize as u64
     } else {
         vodka_f16c_ps2ph as *const () as usize as u64
     };
-    buf.extend_from_slice(&[0x48, 0xB8]);
-    buf.extend_from_slice(&target.to_le_bytes());
-    buf.extend_from_slice(&[0xFF, 0xD0]);
+    emit_raw(buf, cur_rip, &[0x48, 0xB8]);
+    emit_raw(buf, cur_rip, &target.to_le_bytes());
+    emit_raw(buf, cur_rip, &[0xFF, 0xD0]);
 
     for i in 0..16 {
         emit!(buf, cur_rip, Code::VEX_Vmovups_ymm_ymmm256, ymm[i], slot(96 + (i as i64) * 32));
@@ -1268,7 +1273,7 @@ fn emit_f16c(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<
         emit!(buf, cur_rip, Code::VEX_Vmovsd_xmm_m64, dst, slot(64));
     }
 
-    buf.extend_from_slice(&[0x48, 0x89, 0xEC]);
+    emit_raw(buf, cur_rip, &[0x48, 0x89, 0xEC]);
     for r in [Register::RBP, Register::R11, Register::R10, Register::R9, Register::R8, Register::RDX, Register::RCX, Register::RAX] {
         emit!(buf, cur_rip, Code::Pop_r64, r);
     }
