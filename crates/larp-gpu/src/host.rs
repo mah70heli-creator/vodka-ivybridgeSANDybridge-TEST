@@ -16791,6 +16791,12 @@ extern "system" fn window_proc(
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
+    // F9 toggles non-blocking ordinary graphics draws; ignore key-repeat.
+    if message == WM_KEYDOWN && wparam.0 == 0x78 && (lparam.0 & (1isize << 30)) == 0 {
+        let enabled = crate::pipeline::toggle_fast_render();
+        tracing::warn!(enabled, "Press F9 again to restore normal pipeline waits");
+        return LRESULT(0);
+    }
     if let Some(handled) = window_input(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(handled);
     }
