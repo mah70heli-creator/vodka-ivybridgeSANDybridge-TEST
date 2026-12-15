@@ -11,6 +11,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, GetXStateFeaturesMask, LocateXStateFeature, M128A, SetXStateFeaturesMask,
 };
 
+#[cfg(windows)]
+use crate::f16_soft::{f16_to_f32_bits, f32_to_f16_bits};
+
 const XSTATE_AVX: u32 = 2;
 const XSTATE_MASK_AVX: u64 = 1 << XSTATE_AVX;
 
@@ -81,6 +84,7 @@ unsafe fn apply(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
         Mnemonic::Tzcnt => emulate_zcnt(ctx, ins, false),
         Mnemonic::Movbe => unsafe { emulate_movbe(ctx, ins) },
         Mnemonic::Vpmovmskb => emulate_vpmovmskb(ctx, ins),
+        Mnemonic::Vcvtph2ps | Mnemonic::Vcvtps2ph => unsafe { emulate_f16c(ctx, ins) },
         Mnemonic::Vpaddb
         | Mnemonic::Vpaddw
         | Mnemonic::Vpaddd
@@ -243,6 +247,80 @@ fn emulate_zcnt(ctx: &mut CONTEXT, ins: &Instruction, leading: bool) -> bool {
     }
     ctx.EFlags = flags;
     true
+}
+
+#[cfg(windows)]
+unsafe fn emulate_f16c(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
+    match ins.mnemonic() {
+        // vcvtph2ps xmm1, xmm2/m64   (4 halves -> 4 singles)
+        // vcvtph2ps ymm1, xmm2/m128  (8 halves -> 8 singles)
+        Mnemonic::Vcvtph2ps => {
+            if ins.op0_kind() != OpKind::Register {
+                return false;
+            }
+            let dst = ins.op0_register();
+            let lanes = if dst.is_ymm() { 8usize } else { 4 };
+            let mut src = [0u8; 16];
+            match ins.op1_kind() {
+                OpKind::Register => {
+                    let full = unsafe { read_ymm_bytes(ctx, ins.op1_register()) };
+                    src.copy_from_slice(&full[..16]);
+                }
+                OpKind::Memory => {
+                    let Some(ea) = effective_address(ctx, ins) else {
+                        return false;
+                    };
+                    // Read exactly what the instruction reads, so the emulation
+                    // cannot fault where the real instruction would not.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ea as *const u8, src.as_mut_ptr(), lanes * 2)
+                    };
+                }
+                _ => return false,
+            }
+            let mut out = [0u8; 32];
+            for i in 0..lanes {
+                let h = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
+                out[4 * i..4 * i + 4].copy_from_slice(&f16_to_f32_bits(h).to_le_bytes());
+            }
+            // An XMM destination (VEX.128) zeroes the upper half of the YMM.
+            unsafe { write_ymm_bytes(ctx, dst, &out) }
+        }
+        // vcvtps2ph xmm1/m64, xmm2, imm8   (4 singles -> 4 halves)
+        // vcvtps2ph xmm1/m128, ymm2, imm8  (8 singles -> 8 halves)
+        Mnemonic::Vcvtps2ph => {
+            if ins.op1_kind() != OpKind::Register || ins.op_count() < 3 {
+                return false;
+            }
+            let src_reg = ins.op1_register();
+            let lanes = if src_reg.is_ymm() { 8usize } else { 4 };
+            let imm = ins.immediate8();
+            // imm8[2] set: use MXCSR.RC (bits 14:13); otherwise imm8[1:0].
+            let rm = if imm & 4 != 0 {
+                ((ctx.MxCsr >> 13) & 3) as u8
+            } else {
+                imm & 3
+            };
+            let src = unsafe { read_ymm_bytes(ctx, src_reg) };
+            let mut out = [0u8; 32];
+            for i in 0..lanes {
+                let f = u32::from_le_bytes([src[4 * i], src[4 * i + 1], src[4 * i + 2], src[4 * i + 3]]);
+                out[2 * i..2 * i + 2].copy_from_slice(&f32_to_f16_bits(f, rm).to_le_bytes());
+            }
+            match ins.op0_kind() {
+                OpKind::Register => unsafe { write_ymm_bytes(ctx, ins.op0_register(), &out) },
+                OpKind::Memory => {
+                    let Some(ea) = effective_address(ctx, ins) else {
+                        return false;
+                    };
+                    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), ea as *mut u8, lanes * 2) };
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 #[cfg(windows)]

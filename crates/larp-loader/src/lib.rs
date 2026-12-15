@@ -40,6 +40,8 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
+#[cfg(any(windows, test))]
+mod f16_soft;
 mod ud2_traps;
 mod windows;
 

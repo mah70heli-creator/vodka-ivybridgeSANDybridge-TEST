@@ -1,6 +1,8 @@
 //! Static binary translator for pre-Haswell Intel CPUs (such as Ivy Bridge
-//! Core i5-3570K) that support AVX1 / SSE4.2 / POPCNT / F16C / AES / PCLMULQDQ
-//! but lack AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT.
+//! Core i5-3570K) and Sandy Bridge (Core i7-2700K) that support AVX1 / SSE4.2 /
+//! POPCNT / AES / PCLMULQDQ but lack AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT.
+//! F16C (Ivy Bridge and newer only) is software-emulated through `ud2` traps
+//! (`larp-loader/src/ud2_traps.rs`) when the host lacks it.
 
 use anyhow::{Context, Result, bail};
 use iced_x86::{
@@ -23,6 +25,7 @@ pub struct CpuSupport {
     pub bmi2: bool,
     pub fma: bool,
     pub movbe: bool,
+    pub f16c: bool,
     pub clwb: bool,
     pub clzero: bool,
     pub monitorx: bool,
@@ -36,6 +39,7 @@ impl CpuSupport {
             && self.bmi2
             && self.fma
             && self.movbe
+            && self.f16c
             && self.clwb
             && self.clzero
             && self.monitorx
@@ -79,6 +83,7 @@ pub fn is_unsupported(ins: &Instruction, cpu: &CpuSupport) -> bool {
         CpuidFeature::FMA => !cpu.fma,
         CpuidFeature::LZCNT => !cpu.lzcnt,
         CpuidFeature::MOVBE => !cpu.movbe,
+        CpuidFeature::F16C => !cpu.f16c,
         _ => false,
     })
 }
@@ -3119,6 +3124,7 @@ mod tests {
         bmi2: false,
         fma: false,
         movbe: false,
+        f16c: true,
         clwb: false,
         clzero: false,
         monitorx: false,

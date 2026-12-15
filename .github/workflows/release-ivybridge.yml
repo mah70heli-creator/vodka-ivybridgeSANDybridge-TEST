@@ -1,6 +1,6 @@
 name: Release (no AVX2 build)
 
-# Builds vodka.exe for CPUs without AVX2 (target-cpu=ivybridge, see IVYBRIDGE.md)
+# Builds vodka.exe for CPUs without AVX2 (target-cpu=sandybridge, see IVYBRIDGE.md)
 # with upstream's own scripts\build-release.ps1 and publishes the portable zip as a
 # pre-release. Run it from the Actions tab: "Run workflow", enter a tag.
 
