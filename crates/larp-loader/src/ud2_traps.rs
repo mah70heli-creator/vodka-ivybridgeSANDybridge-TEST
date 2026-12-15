@@ -171,7 +171,7 @@ unsafe fn apply(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
 }
 
 /// Converts an IEEE-754 binary16 value to binary32 bits without relying on F16C.
-fn f16_to_f32_bits(value: u16) -> u32 {
+fn f16_to_f32_bits_local(value: u16) -> u32 {
     let sign = u32::from(value & 0x8000) << 16;
     let exp = u32::from((value >> 10) & 0x1f);
     let frac = u32::from(value & 0x03ff);
@@ -347,7 +347,7 @@ unsafe fn emulate_vcvtph2ps(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
     for i in 0..lanes {
         let off = i * 2;
         let half = u16::from_le_bytes([source[off], source[off + 1]]);
-        let bits = f16_to_f32_bits(half);
+        let bits = f16_to_f32_bits_local(half);
         out[i * 4..i * 4 + 4].copy_from_slice(&bits.to_le_bytes());
     }
     unsafe { write_ymm_bytes(ctx, dst, &out) }
