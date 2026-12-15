@@ -1371,11 +1371,24 @@ fn queue(p: &Arc<Pending>) {
 
 /// Lazy mode skips replay of the full creation list. Still prepare the
 /// pipelines a cutscene cannot afford to wait on during its first shots.
+/// Sandy Bridge builds default to this mode: compiling the full historical
+/// PSO list before entering the world can keep low-memory, 4-core hosts on
+/// the loading screen for minutes. Set LARP_LAZY_PIPELINES=0 to opt out.
+fn lazy_pipelines_from(val: Option<&str>, default: bool) -> bool {
+    match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => default,
+    }
+}
+
 fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_LAZY_PIPELINES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        let val = std::env::var("LARP_LAZY_PIPELINES").ok();
+        // The VODKA Sandy Bridge workflow compiles with target-cpu=sandybridge,
+        // which has no AVX2. Keep full-list preloading available on newer builds.
+        lazy_pipelines_from(val.as_deref(), !cfg!(target_feature = "avx2"))
     })
 }
 
@@ -2631,6 +2644,18 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_pipeline_startup_defaults_on_for_sandy_bridge_and_can_be_overridden() {
+        assert!(lazy_pipelines_from(None, true));
+        assert!(!lazy_pipelines_from(None, false));
+        for value in ["0", "off", "false", "no"] {
+            assert!(!lazy_pipelines_from(Some(value), true), "{value}");
+        }
+        for value in ["1", "on", "true", "yes"] {
+            assert!(lazy_pipelines_from(Some(value), false), "{value}");
+        }
+    }
 
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
