@@ -519,6 +519,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     {
         return -1;
     }
+    // A UD2 patch is the normal route. Also decode the original instruction
+    // on #UD as a safety net for code paths that escaped static image rewriting.
+    // SAFETY: the fallback reads only the faulting instruction's executable page.
+    if unsafe { crate::ud2_traps::emulate_faulting(ctx) } {
+        return -1;
+    }
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
