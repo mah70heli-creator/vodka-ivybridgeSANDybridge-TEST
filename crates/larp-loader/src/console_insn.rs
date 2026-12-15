@@ -751,7 +751,11 @@ fn writable_end(at: u64) -> Option<u64> {
     }
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
-    if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
+    if info.State != MEM_COMMIT
+        || !matches!(
+            protect & 0xff,
+            PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY
+        )
     {
         return None;
     }
@@ -771,6 +775,28 @@ fn writable_end(at: u64) -> Option<u64> {
 pub(crate) fn writable_range(at: u64, len: usize) -> bool {
     let Some(end) = at.checked_add(len as u64) else { return false };
     len != 0 && writable_end(at).is_some_and(|region_end| end <= region_end)
+}
+
+/// Whether the complete source range is readable, including execute-readable
+/// and copy-on-write pages. Used before software emulation reads a memory operand.
+#[cfg(windows)]
+pub(crate) fn readable_range(at: u64, len: usize) -> bool {
+    let Some(end) = at.checked_add(len as u64) else { return false };
+    if len == 0 { return false; }
+    let Some(info) = query(at) else { return false };
+    let protect = info.Protect;
+    let base_protect = protect & 0xff;
+    let readable = matches!(
+        base_protect,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    );
+    let region_end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+    info.State == MEM_COMMIT && protect & PAGE_GUARD == 0 && readable && end <= region_end
 }
 
 /// Whether the page after the one holding `rip` is readable, asked once per
