@@ -294,7 +294,7 @@ mod f16c_software_tests {
     #[test]
     fn all_half_values_round_trip_through_f32_except_nan_payload_normalization() {
         for raw in 0u16..=u16::MAX {
-            let f = f16_to_f32_bits(raw);
+            let f = f16_to_f32_bits_local(raw);
             let back = f32_bits_to_f16(f, F16Rounding::NearestEven);
             if raw & 0x7c00 == 0x7c00 && raw & 0x03ff != 0 {
                 assert_eq!(back & 0x7c00, 0x7c00, "NaN/Inf class for {raw:#06x}");
