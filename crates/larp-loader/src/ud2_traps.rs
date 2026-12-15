@@ -80,6 +80,8 @@ unsafe fn apply(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
         Mnemonic::Lzcnt => emulate_zcnt(ctx, ins, true),
         Mnemonic::Tzcnt => emulate_zcnt(ctx, ins, false),
         Mnemonic::Movbe => unsafe { emulate_movbe(ctx, ins) },
+        Mnemonic::Vcvtph2ps => unsafe { emulate_vcvtph2ps(ctx, ins) },
+        Mnemonic::Vcvtps2ph => unsafe { emulate_vcvtps2ph(ctx, ins) },
         Mnemonic::Vpmovmskb => emulate_vpmovmskb(ctx, ins),
         Mnemonic::Vpaddb
         | Mnemonic::Vpaddw
@@ -165,6 +167,221 @@ unsafe fn apply(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
             );
             false
         }
+    }
+}
+
+/// Converts an IEEE-754 binary16 value to binary32 bits without relying on F16C.
+fn f16_to_f32_bits(value: u16) -> u32 {
+    let sign = u32::from(value & 0x8000) << 16;
+    let exp = u32::from((value >> 10) & 0x1f);
+    let frac = u32::from(value & 0x03ff);
+    match exp {
+        0 if frac == 0 => sign,
+        0 => {
+            let mut significand = frac;
+            let mut unbiased = -14i32;
+            while significand & 0x0400 == 0 {
+                significand <<= 1;
+                unbiased -= 1;
+            }
+            significand &= 0x03ff;
+            sign | (((unbiased + 127) as u32) << 23) | (significand << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (frac << 13),
+        _ => sign | ((exp + 112) << 23) | (frac << 13),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum F16Rounding {
+    NearestEven,
+    Down,
+    Up,
+    TowardZero,
+}
+
+fn f16_rounding(imm8: u8, mxcsr: u32) -> F16Rounding {
+    let mode = if imm8 & 4 != 0 { (mxcsr >> 13) & 3 } else { u32::from(imm8 & 3) };
+    match mode {
+        1 => F16Rounding::Down,
+        2 => F16Rounding::Up,
+        3 => F16Rounding::TowardZero,
+        _ => F16Rounding::NearestEven,
+    }
+}
+
+fn should_increment(sign: bool, truncated: u64, remainder: u64, halfway: Option<u64>, mode: F16Rounding) -> bool {
+    if remainder == 0 { return false; }
+    match mode {
+        F16Rounding::NearestEven => halfway.is_some_and(|half| remainder > half || (remainder == half && truncated & 1 != 0)),
+        F16Rounding::Down => sign,
+        F16Rounding::Up => !sign,
+        F16Rounding::TowardZero => false,
+    }
+}
+
+/// Converts binary32 bits to IEEE-754 binary16 bits with F16C's four rounding modes.
+fn f32_bits_to_f16(bits: u32, mode: F16Rounding) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let negative = sign != 0;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ff_ff;
+    if exp == 255 {
+        if frac == 0 { return sign | 0x7c00; }
+        let payload = ((frac >> 13) as u16) | 0x0200;
+        return sign | 0x7c00 | payload.max(1);
+    }
+    if exp == 0 {
+        // All binary32 subnormals are below binary16's halfway-to-zero threshold.
+        return match mode {
+            F16Rounding::Up if !negative => sign | 1,
+            F16Rounding::Down if negative => sign | 1,
+            _ => sign,
+        };
+    }
+
+    let unbiased = exp - 127;
+    let significand = u64::from((1 << 23) | frac);
+    if unbiased > 15 {
+        return overflow_f16(sign, mode);
+    }
+
+    if unbiased >= -14 {
+        let mut half_exp = (unbiased + 15) as u16;
+        let truncated = (frac >> 13) as u64;
+        let remainder = u64::from(frac & 0x1fff);
+        if should_increment(negative, truncated, remainder, Some(0x1000), mode) {
+            let rounded = truncated + 1;
+            if rounded == 0x400 {
+                half_exp += 1;
+                if half_exp >= 31 { return overflow_f16(sign, mode); }
+                return sign | (half_exp << 10);
+            }
+            return sign | (half_exp << 10) | rounded as u16;
+        }
+        return sign | (half_exp << 10) | truncated as u16;
+    }
+
+    // The hidden binary32 significand is shifted into the 10-bit subnormal field.
+    let shift = (-1 - unbiased) as u32;
+    let (truncated, remainder, halfway) = if shift >= 64 {
+        (0u64, significand, None)
+    } else {
+        let mask = (1u64 << shift) - 1;
+        let half = 1u64 << (shift - 1);
+        (significand >> shift, significand & mask, Some(half))
+    };
+    let rounded = truncated + if should_increment(negative, truncated, remainder, halfway, mode) { 1 } else { 0 };
+    if rounded >= 0x400 {
+        sign | 0x0400
+    } else {
+        sign | rounded as u16
+    }
+}
+
+fn overflow_f16(sign: u16, mode: F16Rounding) -> u16 {
+    let negative = sign != 0;
+    let to_infinity = matches!(mode, F16Rounding::NearestEven)
+        || matches!(mode, F16Rounding::Up) && !negative
+        || matches!(mode, F16Rounding::Down) && negative;
+    sign | if to_infinity { 0x7c00 } else { 0x7bff }
+}
+
+#[cfg(test)]
+mod f16c_software_tests {
+    use super::*;
+
+    #[test]
+    fn all_half_values_round_trip_through_f32_except_nan_payload_normalization() {
+        for raw in 0u16..=u16::MAX {
+            let f = f16_to_f32_bits(raw);
+            let back = f32_bits_to_f16(f, F16Rounding::NearestEven);
+            if raw & 0x7c00 == 0x7c00 && raw & 0x03ff != 0 {
+                assert_eq!(back & 0x7c00, 0x7c00, "NaN/Inf class for {raw:#06x}");
+                assert_ne!(back & 0x03ff, 0, "NaN payload for {raw:#06x}");
+            } else {
+                assert_eq!(back, raw, "binary16 round-trip for {raw:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn f32_to_f16_handles_ties_and_directed_rounding() {
+        let halfway = 1.0f32.to_bits() + (1 << 12);
+        assert_eq!(f32_bits_to_f16(1.0f32.to_bits(), F16Rounding::NearestEven), 0x3c00);
+        assert_eq!(f32_bits_to_f16(halfway, F16Rounding::NearestEven), 0x3c00);
+        assert_eq!(f32_bits_to_f16(halfway, F16Rounding::Up), 0x3c01);
+        assert_eq!(f32_bits_to_f16(halfway, F16Rounding::Down), 0x3c00);
+        assert_eq!(f32_bits_to_f16((-(f32::from_bits(halfway))).to_bits(), F16Rounding::Down), 0xbc01);
+        assert_eq!(f32_bits_to_f16((-(f32::from_bits(halfway))).to_bits(), F16Rounding::Up), 0xbc00);
+        assert_eq!(f32_bits_to_f16(f32::INFINITY.to_bits(), F16Rounding::Down), 0x7c00);
+        assert_eq!(f32_bits_to_f16(f32::MAX.to_bits(), F16Rounding::TowardZero), 0x7bff);
+    }
+}
+
+#[cfg(windows)]
+unsafe fn emulate_vcvtph2ps(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
+    if ins.op0_kind() != OpKind::Register {
+        return false;
+    }
+    let dst = ins.op0_register();
+    if !dst.is_xmm() && !dst.is_ymm() {
+        return false;
+    }
+    let lanes = if dst.is_ymm() { 8 } else { 4 };
+    let source_len = lanes * 2;
+    let source = match ins.op1_kind() {
+        OpKind::Register => unsafe { read_ymm_bytes(ctx, ins.op1_register()) },
+        OpKind::Memory => {
+            let Some(ea) = effective_address(ctx, ins) else { return false };
+            let mut bytes = [0u8; 32];
+            unsafe { std::ptr::copy_nonoverlapping(ea as *const u8, bytes.as_mut_ptr(), source_len) };
+            bytes
+        }
+        _ => return false,
+    };
+    let mut out = [0u8; 32];
+    for i in 0..lanes {
+        let off = i * 2;
+        let half = u16::from_le_bytes([source[off], source[off + 1]]);
+        let bits = f16_to_f32_bits(half);
+        out[i * 4..i * 4 + 4].copy_from_slice(&bits.to_le_bytes());
+    }
+    unsafe { write_ymm_bytes(ctx, dst, &out) }
+}
+
+#[cfg(windows)]
+unsafe fn emulate_vcvtps2ph(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
+    if ins.op1_kind() != OpKind::Register {
+        return false;
+    }
+    let src = ins.op1_register();
+    if !src.is_xmm() && !src.is_ymm() {
+        return false;
+    }
+    let lanes = if src.is_ymm() { 8 } else { 4 };
+    let source = unsafe { read_ymm_bytes(ctx, src) };
+    let mxcsr = unsafe { ctx.Anonymous.FltSave.MxCsr };
+    let rounding = f16_rounding(ins.immediate8(), mxcsr);
+    let mut out = [0u8; 32];
+    for i in 0..lanes {
+        let off = i * 4;
+        let bits = u32::from_le_bytes(source[off..off + 4].try_into().unwrap());
+        let half = f32_bits_to_f16(bits, rounding);
+        out[i * 2..i * 2 + 2].copy_from_slice(&half.to_le_bytes());
+    }
+    match ins.op0_kind() {
+        OpKind::Register => unsafe { write_ymm_bytes(ctx, ins.op0_register(), &out) },
+        OpKind::Memory => {
+            let Some(ea) = effective_address(ctx, ins) else { return false };
+            let len = lanes * 2;
+            if !crate::console_insn::writable_range(ea, len) {
+                return false;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), ea as *mut u8, len) };
+            true
+        }
+        _ => false,
     }
 }
 
