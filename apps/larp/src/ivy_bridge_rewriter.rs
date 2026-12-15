@@ -938,7 +938,31 @@ fn encode_fits(ins: &Instruction, ip: u64, max_len: usize) -> Option<Vec<u8>> {
 /// behavior and width) so they patch completely in-place with zero overhead.
 fn try_in_place_avx1(ins: &Instruction) -> Option<Instruction> {
     let m = ins.mnemonic();
+
+    // Kapemero's Sandy Bridge patch identifies two 128-bit broadcasts that
+    // have exact AVX1 equivalents. Lower them before the general trampoline
+    // planner so these hot instructions need neither a code cave nor a VEH
+    // round-trip. The 32-bit broadcast is a zero-control VPSHUFD; the 64-bit
+    // broadcast is VMOVDDUP. Both preserve the complete XMM result.
+    if m == Mnemonic::Vpbroadcastd
+        && ins.op0_register().is_xmm()
+        && ins.op1_kind() == OpKind::Register
+    {
+        return Instruction::with3(
+            Code::VEX_Vpshufd_xmm_xmmm128_imm8,
+            ins.op0_register(),
+            ins.op1_register(),
+            0u32,
+        )
+        .ok();
+    }
+
     let code = match m {
+        Mnemonic::Vpbroadcastq
+            if ins.op0_register().is_xmm() && ins.op1_kind() == OpKind::Register =>
+        {
+            Code::VEX_Vmovddup_xmm_xmmm64
+        }
         Mnemonic::Vextracti128 => Code::VEX_Vextractf128_xmmm128_ymm_imm8,
         Mnemonic::Vinserti128 => Code::VEX_Vinsertf128_ymm_ymm_xmmm128_imm8,
         Mnemonic::Vperm2i128 => Code::VEX_Vperm2f128_ymm_ymm_ymmm256_imm8,
@@ -3207,6 +3231,28 @@ mod tests {
         let res = invoke(page);
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
         res
+    }
+
+    #[test]
+    fn in_place_128_bit_broadcasts_lower_to_avx1() {
+        for (bytes, expected) in [
+            (&[0xC4, 0xE2, 0x79, 0x58, 0xC1][..], Mnemonic::Vpshufd),
+            (&[0xC4, 0xE2, 0x79, 0x59, 0xC1][..], Mnemonic::Vmovddup),
+        ] {
+            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
+            let original = decoder.decode();
+            assert!(!original.is_invalid());
+            let lowered = try_in_place_avx1(&original).expect("AVX1 equivalent");
+            assert_eq!(lowered.mnemonic(), expected);
+
+            let encoded = encode_fits(&lowered, original.ip(), original.len())
+                .expect("same-length AVX1 encoding");
+            let mut check = Decoder::with_ip(64, &encoded, original.ip(), DecoderOptions::NONE);
+            let decoded = check.decode();
+            assert!(!decoded.is_invalid());
+            assert_eq!(decoded.mnemonic(), expected);
+            assert!(!is_unsupported(&decoded, &IVY_CPU));
+        }
     }
 
     #[test]
