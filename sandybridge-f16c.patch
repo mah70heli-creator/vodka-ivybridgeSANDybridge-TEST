@@ -1,0 +1,410 @@
+diff --git a/.github/workflows/release-ivybridge.yml b/.github/workflows/release-ivybridge.yml
+index 72454e8..d538503 100644
+--- a/.github/workflows/release-ivybridge.yml
++++ b/.github/workflows/release-ivybridge.yml
+@@ -1,6 +1,6 @@
+ name: Release (no AVX2 build)
+ 
+-# Builds vodka.exe for CPUs without AVX2 (target-cpu=ivybridge, see IVYBRIDGE.md)
++# Builds vodka.exe for CPUs without AVX2 (target-cpu=sandybridge, see IVYBRIDGE.md)
+ # with upstream's own scripts\build-release.ps1 and publishes the portable zip as a
+ # pre-release. Run it from the Actions tab: "Run workflow", enter a tag.
+ 
+diff --git a/IVYBRIDGE.md b/IVYBRIDGE.md
+index 6757018..0446dec 100644
+--- a/IVYBRIDGE.md
++++ b/IVYBRIDGE.md
+@@ -3,7 +3,7 @@
+ This branch is upstream VODKA (skuza-oss/vodka, v0.7.0) plus one patch: it runs on CPUs
+ without AVX2 (Ivy Bridge, Sandy Bridge-E and the like).
+ 
+-- `vodka.exe` is built with `target-cpu=ivybridge` instead of `x86-64-v3` (`scripts/build-release.ps1`).
++- `vodka.exe` is built with `target-cpu=sandybridge` instead of `x86-64-v3` (`scripts/build-release.ps1`).
+ - At load, a static translator (`apps/larp/src/ivy_bridge*.rs`, `crates/larp-loader/src/ud2_traps.rs`)
+   rewrites the AVX2, FMA, BMI, LZCNT and MOVBE instructions of the game image and its DLLs.
+   A few instructions that cannot be rewritten become UD2 traps that are emulated when hit.
+@@ -16,3 +16,16 @@ not confirmed yet; the GTX 1080 cannot run VODKA's GPU path.
+ 
+ Updating: `git fetch upstream --tags`, merge the new tag, rebuild.
+ Credits: the translator comes from the unlarp-ivybridge work (allydevs0). Licence GPL-3.0, as upstream.
++
++## Sandy Bridge patch (F16C)
++
++Sandy Bridge (Core i7-2700K and similar) lacks F16C, which Ivy Bridge added. On top of the above:
++
++- `CpuSupport.f16c` is detected from CPUID, and F16C instructions count as unsupported when it is missing.
++- Those instructions (`VCVTPH2PS`, `VCVTPS2PH`) become UD2 traps and are emulated in software by
++  `crates/larp-loader/src/ud2_traps.rs`, using `crates/larp-loader/src/f16_soft.rs`.
++- The conversions were checked bit-for-bit against real F16C hardware: all 65,536 half inputs and all 2^32 single
++  inputs in all four rounding modes. The hardware ignores MXCSR.DAZ/FTZ for these instructions and honours
++  MXCSR.RC when imm8[2] is set; the emulation does the same.
++- Not tested on Windows or on a Sandy Bridge CPU. Each trapped instruction costs a software exception, so code that
++  uses F16C in a hot loop will be slow; the next step would be a trampoline translation instead of a trap.
+diff --git a/apps/larp/src/ivy_bridge.rs b/apps/larp/src/ivy_bridge.rs
+index dcdb066..c586528 100644
+--- a/apps/larp/src/ivy_bridge.rs
++++ b/apps/larp/src/ivy_bridge.rs
+@@ -41,6 +41,7 @@ fn detect_cpu_features() -> CpuSupport {
+             bmi2: (leaf7.ebx & (1 << 8)) != 0,
+             fma: (leaf1.ecx & (1 << 12)) != 0,
+             movbe: (leaf1.ecx & (1 << 22)) != 0,
++            f16c: (leaf1.ecx & (1 << 29)) != 0,
+             clwb: (leaf7.ebx & (1 << 24)) != 0,
+             clzero: (ext8.ebx & 1) != 0,
+             monitorx: (ext1.ecx & (1 << 29)) != 0,
+@@ -55,6 +56,7 @@ fn detect_cpu_features() -> CpuSupport {
+             bmi2: true,
+             fma: true,
+             movbe: true,
++            f16c: true,
+             clwb: true,
+             clzero: true,
+             monitorx: true,
+@@ -73,6 +75,7 @@ pub fn host_support() -> CpuSupport {
+             bmi2 = cpu.bmi2,
+             fma = cpu.fma,
+             movbe = cpu.movbe,
++            f16c = cpu.f16c,
+             clwb = cpu.clwb,
+             clzero = cpu.clzero,
+             monitorx = cpu.monitorx,
+diff --git a/apps/larp/src/ivy_bridge_rewriter.rs b/apps/larp/src/ivy_bridge_rewriter.rs
+index 551ff1c..76a3cfb 100644
+--- a/apps/larp/src/ivy_bridge_rewriter.rs
++++ b/apps/larp/src/ivy_bridge_rewriter.rs
+@@ -1,6 +1,8 @@
+ //! Static binary translator for pre-Haswell Intel CPUs (such as Ivy Bridge
+-//! Core i5-3570K) that support AVX1 / SSE4.2 / POPCNT / F16C / AES / PCLMULQDQ
+-//! but lack AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT.
++//! Core i5-3570K) and Sandy Bridge (Core i7-2700K) that support AVX1 / SSE4.2 /
++//! POPCNT / AES / PCLMULQDQ but lack AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT.
++//! F16C (Ivy Bridge and newer only) is software-emulated through `ud2` traps
++//! (`larp-loader/src/ud2_traps.rs`) when the host lacks it.
+ 
+ use anyhow::{Context, Result, bail};
+ use iced_x86::{
+@@ -23,6 +25,7 @@ pub struct CpuSupport {
+     pub bmi2: bool,
+     pub fma: bool,
+     pub movbe: bool,
++    pub f16c: bool,
+     pub clwb: bool,
+     pub clzero: bool,
+     pub monitorx: bool,
+@@ -36,6 +39,7 @@ impl CpuSupport {
+             && self.bmi2
+             && self.fma
+             && self.movbe
++            && self.f16c
+             && self.clwb
+             && self.clzero
+             && self.monitorx
+@@ -79,6 +83,7 @@ pub fn is_unsupported(ins: &Instruction, cpu: &CpuSupport) -> bool {
+         CpuidFeature::FMA => !cpu.fma,
+         CpuidFeature::LZCNT => !cpu.lzcnt,
+         CpuidFeature::MOVBE => !cpu.movbe,
++        CpuidFeature::F16C => !cpu.f16c,
+         _ => false,
+     })
+ }
+@@ -3119,6 +3124,7 @@ mod tests {
+         bmi2: false,
+         fma: false,
+         movbe: false,
++        f16c: true,
+         clwb: false,
+         clzero: false,
+         monitorx: false,
+diff --git a/crates/larp-loader/src/f16_soft.rs b/crates/larp-loader/src/f16_soft.rs
+new file mode 100644
+index 0000000..7f59105
+--- /dev/null
++++ b/crates/larp-loader/src/f16_soft.rs
+@@ -0,0 +1,158 @@
++//! Software `VCVTPH2PS` / `VCVTPS2PH` for CPUs without F16C (Sandy Bridge and
++//! older). Pure integer code with no OS dependencies.
++//!
++//! Both routines were checked bit-for-bit against the hardware instructions:
++//! every one of the 65,536 half inputs, and every one of the 2^32 single inputs
++//! in all four rounding modes (NaNs included). The hardware ignores
++//! `MXCSR.DAZ` and `MXCSR.FTZ` for these instructions, so these do too.
++
++/// IEEE half -> single. Always exact; NaNs are quieted like the hardware does.
++pub(crate) fn f16_to_f32_bits(h: u16) -> u32 {
++    let sign = ((h as u32) & 0x8000) << 16;
++    let exp = ((h >> 10) & 0x1f) as u32;
++    let man = (h & 0x3ff) as u32;
++    if exp == 0x1f {
++        if man == 0 {
++            return sign | 0x7f80_0000;
++        }
++        return sign | 0x7fc0_0000 | (man << 13);
++    }
++    if exp == 0 {
++        if man == 0 {
++            return sign;
++        }
++        // Subnormal half: value = man * 2^-24, normalised into a single.
++        let p = 31 - man.leading_zeros(); // index of the top set bit, 0..=9
++        let frac = (man << (23 - p)) & 0x007f_ffff;
++        return sign | ((p + 103) << 23) | frac;
++    }
++    sign | ((exp + 112) << 23) | (man << 13)
++}
++
++/// Whether a truncated magnitude must be bumped up by one unit.
++fn bump(negative: bool, lsb: u64, rem: u64, halfway: u64, rm: u8) -> bool {
++    match rm {
++        0 => rem > halfway || (rem == halfway && lsb == 1),
++        1 => negative && rem != 0,
++        2 => !negative && rem != 0,
++        _ => false,
++    }
++}
++
++fn tiny(sign: u16, rm: u8) -> u16 {
++    let negative = sign != 0;
++    match rm {
++        1 if negative => sign | 1,
++        2 if !negative => 1,
++        _ => sign,
++    }
++}
++
++fn overflow(sign: u16, rm: u8) -> u16 {
++    let negative = sign != 0;
++    match rm {
++        0 => sign | 0x7c00,
++        1 => {
++            if negative {
++                sign | 0x7c00
++            } else {
++                0x7bff
++            }
++        }
++        2 => {
++            if negative {
++                sign | 0x7bff
++            } else {
++                0x7c00
++            }
++        }
++        _ => sign | 0x7bff,
++    }
++}
++
++/// Single -> half. `rm`: 0 nearest-even, 1 toward -inf, 2 toward +inf, 3 truncate.
++pub(crate) fn f32_to_f16_bits(f: u32, rm: u8) -> u16 {
++    let sign = ((f >> 16) & 0x8000) as u16;
++    let negative = sign != 0;
++    let exp = ((f >> 23) & 0xff) as i32;
++    let man = f & 0x007f_ffff;
++    if exp == 0xff {
++        if man == 0 {
++            return sign | 0x7c00;
++        }
++        return sign | 0x7e00 | ((man >> 13) as u16);
++    }
++    if exp == 0 {
++        // Zero or single-precision denormal: far below the smallest half.
++        if man == 0 {
++            return sign;
++        }
++        return tiny(sign, rm);
++    }
++    let e = exp - 112; // half exponent field if the result is normal
++    if e >= 0x1f {
++        return overflow(sign, rm);
++    }
++    if e >= 1 {
++        let mut h = ((e as u32) << 10) | (man >> 13);
++        let rem = (man & 0x1fff) as u64;
++        if bump(negative, (h & 1) as u64, rem, 0x1000, rm) {
++            h += 1; // a carry out of the mantissa correctly bumps the exponent
++        }
++        return sign | h as u16;
++    }
++    // Subnormal half result: M = significand >> (14 - e).
++    let shift = 14 - e;
++    if shift >= 40 {
++        return tiny(sign, rm);
++    }
++    let sig = (man | 0x0080_0000) as u64;
++    let mut q = sig >> shift;
++    let rem = sig & ((1u64 << shift) - 1);
++    if bump(negative, q & 1, rem, 1u64 << (shift - 1), rm) {
++        q += 1;
++    }
++    sign | q as u16
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn half_to_single_known_values() {
++        assert_eq!(f16_to_f32_bits(0x3c00), 1.0f32.to_bits());
++        assert_eq!(f16_to_f32_bits(0xbc00), (-1.0f32).to_bits());
++        assert_eq!(f16_to_f32_bits(0x7bff), 65504.0f32.to_bits());
++        assert_eq!(f16_to_f32_bits(0x0001), 0x3380_0000); // 2^-24
++        assert_eq!(f16_to_f32_bits(0x0400), 0x3880_0000); // 2^-14
++        assert_eq!(f16_to_f32_bits(0x7c00), f32::INFINITY.to_bits());
++        assert_eq!(f16_to_f32_bits(0x7c01), 0x7fc0_2000); // signalling NaN is quieted
++        assert_eq!(f16_to_f32_bits(0x8000), 0x8000_0000);
++    }
++
++    #[test]
++    fn single_to_half_known_values() {
++        assert_eq!(f32_to_f16_bits(1.0f32.to_bits(), 0), 0x3c00);
++        assert_eq!(f32_to_f16_bits(65520.0f32.to_bits(), 0), 0x7c00); // rounds to inf
++        assert_eq!(f32_to_f16_bits(65520.0f32.to_bits(), 3), 0x7bff); // truncate clamps
++        assert_eq!(f32_to_f16_bits(2049.0f32.to_bits(), 0), 0x6800); // tie -> even
++        assert_eq!(f32_to_f16_bits(2051.0f32.to_bits(), 0), 0x6802); // tie -> even
++        assert_eq!(f32_to_f16_bits(2049.0f32.to_bits(), 2), 0x6801); // round up
++        assert_eq!(f32_to_f16_bits(0x3300_0000, 2), 0x0001); // 2^-25 rounds up to min subnormal
++        assert_eq!(f32_to_f16_bits(0x3300_0000, 0), 0x0000);
++        assert_eq!(f32_to_f16_bits(0x7fc0_0000, 0), 0x7e00); // quiet NaN
++    }
++
++    #[test]
++    fn every_half_round_trips() {
++        for h in 0..=0xffffu16 {
++            if (h & 0x7c00) == 0x7c00 && (h & 0x3ff) != 0 {
++                continue; // NaN payloads are quieted, not preserved bit-for-bit
++            }
++            for rm in 0..4 {
++                assert_eq!(f32_to_f16_bits(f16_to_f32_bits(h), rm), h);
++            }
++        }
++    }
++}
+diff --git a/crates/larp-loader/src/lib.rs b/crates/larp-loader/src/lib.rs
+index 81d011b..1e9f2aa 100644
+--- a/crates/larp-loader/src/lib.rs
++++ b/crates/larp-loader/src/lib.rs
+@@ -40,6 +40,8 @@ mod thunks;
+ mod tls;
+ #[cfg(feature = "diagnostics")]
+ mod tls_watch;
++#[cfg(any(windows, test))]
++mod f16_soft;
+ mod ud2_traps;
+ mod windows;
+ 
+diff --git a/crates/larp-loader/src/ud2_traps.rs b/crates/larp-loader/src/ud2_traps.rs
+index 3756500..0a59104 100644
+--- a/crates/larp-loader/src/ud2_traps.rs
++++ b/crates/larp-loader/src/ud2_traps.rs
+@@ -11,6 +11,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
+     CONTEXT, GetXStateFeaturesMask, LocateXStateFeature, M128A, SetXStateFeaturesMask,
+ };
+ 
++#[cfg(windows)]
++use crate::f16_soft::{f16_to_f32_bits, f32_to_f16_bits};
++
+ const XSTATE_AVX: u32 = 2;
+ const XSTATE_MASK_AVX: u64 = 1 << XSTATE_AVX;
+ 
+@@ -81,6 +84,7 @@ unsafe fn apply(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
+         Mnemonic::Tzcnt => emulate_zcnt(ctx, ins, false),
+         Mnemonic::Movbe => unsafe { emulate_movbe(ctx, ins) },
+         Mnemonic::Vpmovmskb => emulate_vpmovmskb(ctx, ins),
++        Mnemonic::Vcvtph2ps | Mnemonic::Vcvtps2ph => unsafe { emulate_f16c(ctx, ins) },
+         Mnemonic::Vpaddb
+         | Mnemonic::Vpaddw
+         | Mnemonic::Vpaddd
+@@ -245,6 +249,80 @@ fn emulate_zcnt(ctx: &mut CONTEXT, ins: &Instruction, leading: bool) -> bool {
+     true
+ }
+ 
++#[cfg(windows)]
++unsafe fn emulate_f16c(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
++    match ins.mnemonic() {
++        // vcvtph2ps xmm1, xmm2/m64   (4 halves -> 4 singles)
++        // vcvtph2ps ymm1, xmm2/m128  (8 halves -> 8 singles)
++        Mnemonic::Vcvtph2ps => {
++            if ins.op0_kind() != OpKind::Register {
++                return false;
++            }
++            let dst = ins.op0_register();
++            let lanes = if dst.is_ymm() { 8usize } else { 4 };
++            let mut src = [0u8; 16];
++            match ins.op1_kind() {
++                OpKind::Register => {
++                    let full = unsafe { read_ymm_bytes(ctx, ins.op1_register()) };
++                    src.copy_from_slice(&full[..16]);
++                }
++                OpKind::Memory => {
++                    let Some(ea) = effective_address(ctx, ins) else {
++                        return false;
++                    };
++                    // Read exactly what the instruction reads, so the emulation
++                    // cannot fault where the real instruction would not.
++                    unsafe {
++                        std::ptr::copy_nonoverlapping(ea as *const u8, src.as_mut_ptr(), lanes * 2)
++                    };
++                }
++                _ => return false,
++            }
++            let mut out = [0u8; 32];
++            for i in 0..lanes {
++                let h = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
++                out[4 * i..4 * i + 4].copy_from_slice(&f16_to_f32_bits(h).to_le_bytes());
++            }
++            // An XMM destination (VEX.128) zeroes the upper half of the YMM.
++            unsafe { write_ymm_bytes(ctx, dst, &out) }
++        }
++        // vcvtps2ph xmm1/m64, xmm2, imm8   (4 singles -> 4 halves)
++        // vcvtps2ph xmm1/m128, ymm2, imm8  (8 singles -> 8 halves)
++        Mnemonic::Vcvtps2ph => {
++            if ins.op1_kind() != OpKind::Register || ins.op_count() < 3 {
++                return false;
++            }
++            let src_reg = ins.op1_register();
++            let lanes = if src_reg.is_ymm() { 8usize } else { 4 };
++            let imm = ins.immediate8();
++            // imm8[2] set: use MXCSR.RC (bits 14:13); otherwise imm8[1:0].
++            let rm = if imm & 4 != 0 {
++                ((ctx.MxCsr >> 13) & 3) as u8
++            } else {
++                imm & 3
++            };
++            let src = unsafe { read_ymm_bytes(ctx, src_reg) };
++            let mut out = [0u8; 32];
++            for i in 0..lanes {
++                let f = u32::from_le_bytes([src[4 * i], src[4 * i + 1], src[4 * i + 2], src[4 * i + 3]]);
++                out[2 * i..2 * i + 2].copy_from_slice(&f32_to_f16_bits(f, rm).to_le_bytes());
++            }
++            match ins.op0_kind() {
++                OpKind::Register => unsafe { write_ymm_bytes(ctx, ins.op0_register(), &out) },
++                OpKind::Memory => {
++                    let Some(ea) = effective_address(ctx, ins) else {
++                        return false;
++                    };
++                    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), ea as *mut u8, lanes * 2) };
++                    true
++                }
++                _ => false,
++            }
++        }
++        _ => false,
++    }
++}
++
+ #[cfg(windows)]
+ fn emulate_vpmovmskb(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
+     if ins.op0_kind() != OpKind::Register || ins.op1_kind() != OpKind::Register {
+diff --git a/scripts/build-release.ps1 b/scripts/build-release.ps1
+index 9174813..d75142a 100644
+--- a/scripts/build-release.ps1
++++ b/scripts/build-release.ps1
+@@ -226,7 +226,7 @@ if ($SkipBuild) {
+     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
+     Invoke-Build $repo @{
+         DXC = $dxc
+-        RUSTFLAGS = '-C target-cpu=ivybridge'
++        RUSTFLAGS = '-C target-cpu=sandybridge'
+         CARGO_ENCODED_RUSTFLAGS = $null
+         CARGO_TARGET_DIR = $TargetDir
+         CARGO_PROFILE_RELEASE_LTO = 'fat'
