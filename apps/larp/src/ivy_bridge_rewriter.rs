@@ -47,8 +47,6 @@ const MAX_TRAMPOLINE_RESERVE: usize = 4096;
 pub struct CpuSupport {
     pub lzcnt: bool,
     pub avx2: bool,
-    /// F16C is absent on Sandy Bridge; emulate its half/float conversions.
-    pub f16c: bool,
     pub bmi1: bool,
     pub bmi2: bool,
     pub fma: bool,
@@ -62,7 +60,6 @@ impl CpuSupport {
     pub fn all_supported(&self) -> bool {
         self.lzcnt
             && self.avx2
-            && self.f16c
             && self.bmi1
             && self.bmi2
             && self.fma
@@ -105,7 +102,6 @@ pub fn is_unsupported(ins: &Instruction, cpu: &CpuSupport) -> bool {
     }
     ins.cpuid_features().iter().any(|&f| match f {
         CpuidFeature::AVX2 => !cpu.avx2,
-        CpuidFeature::F16C => !cpu.f16c,
         CpuidFeature::BMI1 => !cpu.bmi1,
         CpuidFeature::BMI2 => !cpu.bmi2,
         CpuidFeature::FMA => !cpu.fma,
@@ -3374,7 +3370,6 @@ mod tests {
     const IVY_CPU: CpuSupport = CpuSupport {
         lzcnt: false,
         avx2: false,
-        f16c: false,
         bmi1: false,
         bmi2: false,
         fma: false,
