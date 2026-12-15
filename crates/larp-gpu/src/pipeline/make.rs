@@ -78,7 +78,11 @@ fn parse_preload_no_depth_mode(val: Option<&str>, _on_wine: bool) -> PreloadNoDe
         return default;
     }
     match s.as_str() {
-        "auto" | "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => {
+        // Older launchers set "auto" by default. On this low-memory target
+        // that queues tens of thousands of unseen shadow PSOs and needlessly
+        // prolongs startup; treat it as the short, drawn-only policy.
+        "auto" => PreloadNoDepthMode::Drawn,
+        "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => {
             PreloadNoDepthMode::Auto
         }
         "all" => PreloadNoDepthMode::All,
@@ -3025,6 +3029,7 @@ mod tests {
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
         assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
+        assert_eq!(parse_preload_no_depth_mode(Some("auto"), false), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false), PreloadNoDepthMode::Auto);
         assert_eq!(parse_preload_no_depth_mode(Some("drawn"), false), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("0"), false), PreloadNoDepthMode::Off);
