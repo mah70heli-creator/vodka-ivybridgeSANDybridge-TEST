@@ -50,6 +50,7 @@ pub struct CpuSupport {
     pub bmi1: bool,
     pub bmi2: bool,
     pub fma: bool,
+    pub f16c: bool,
     pub movbe: bool,
     pub clwb: bool,
     pub clzero: bool,
@@ -63,6 +64,7 @@ impl CpuSupport {
             && self.bmi1
             && self.bmi2
             && self.fma
+            && self.f16c
             && self.movbe
             && self.clwb
             && self.clzero
@@ -105,6 +107,7 @@ pub fn is_unsupported(ins: &Instruction, cpu: &CpuSupport) -> bool {
         CpuidFeature::BMI1 => !cpu.bmi1,
         CpuidFeature::BMI2 => !cpu.bmi2,
         CpuidFeature::FMA => !cpu.fma,
+        CpuidFeature::F16C => !cpu.f16c,
         CpuidFeature::LZCNT => !cpu.lzcnt,
         CpuidFeature::MOVBE => !cpu.movbe,
         _ => false,
@@ -1039,15 +1042,26 @@ fn is_f16c(ins: &Instruction) -> bool {
 }
 
 fn f16c_cave_safe(ins: &Instruction) -> bool {
-    if ins.segment_prefix() != Register::None {
+    // The code-cave emitter writes the result to a vector register. Do not
+    // route VCVTPS2PH memory destinations through it; those stay on the
+    // instruction-level software fallback.
+    if ins.segment_prefix() != Register::None || ins.op0_kind() != OpKind::Register {
         return false;
     }
     match ins.mnemonic() {
-        Mnemonic::Vcvtph2ps if ins.op1_kind() == OpKind::Memory => {
-            !matches!(ins.memory_base(), Register::RSP | Register::RBP)
-                && !matches!(ins.memory_index(), Register::RSP | Register::RBP)
+        Mnemonic::Vcvtph2ps => match ins.op1_kind() {
+            // VCVTPH2PS register sources are XMM even when the destination is YMM.
+            OpKind::Register => ins.op1_register().is_xmm(),
+            OpKind::Memory => {
+                !matches!(ins.memory_base(), Register::RSP | Register::RBP)
+                    && !matches!(ins.memory_index(), Register::RSP | Register::RBP)
+            }
+            _ => false,
+        },
+        Mnemonic::Vcvtps2ph => {
+            ins.op1_kind() == OpKind::Register
+                && (ins.op1_register().is_xmm() || ins.op1_register().is_ymm())
         }
-        Mnemonic::Vcvtps2ph => ins.op1_kind() == OpKind::Register,
         _ => false,
     }
 }
@@ -3373,6 +3387,7 @@ mod tests {
         bmi1: false,
         bmi2: false,
         fma: false,
+        f16c: false,
         movbe: false,
         clwb: false,
         clzero: false,
