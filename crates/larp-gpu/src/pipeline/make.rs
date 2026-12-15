@@ -66,11 +66,10 @@ enum PreloadNoDepthMode {
     Off,
 }
 
-fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
+fn parse_preload_no_depth_mode(val: Option<&str>, _on_wine: bool) -> PreloadNoDepthMode {
     // Keep startup short on every host: only previously drawn, bake, and
     // culling pipelines are preloaded. Unseen graphics compile on demand.
     let default = PreloadNoDepthMode::Drawn;
-    let _ = on_wine;
     let Some(raw) = val else {
         return default;
     };
