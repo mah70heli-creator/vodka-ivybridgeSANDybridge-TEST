@@ -37,7 +37,6 @@ fn detect_cpu_features() -> CpuSupport {
         CpuSupport {
             lzcnt: (ext1.ecx & (1 << 5)) != 0,
             avx2: (leaf7.ebx & (1 << 5)) != 0,
-            f16c: (leaf1.ecx & (1 << 29)) != 0,
             bmi1: (leaf7.ebx & (1 << 3)) != 0,
             bmi2: (leaf7.ebx & (1 << 8)) != 0,
             fma: (leaf1.ecx & (1 << 12)) != 0,
@@ -52,7 +51,6 @@ fn detect_cpu_features() -> CpuSupport {
         CpuSupport {
             lzcnt: true,
             avx2: true,
-            f16c: true,
             bmi1: true,
             bmi2: true,
             fma: true,
@@ -71,7 +69,6 @@ pub fn host_support() -> CpuSupport {
         tracing::info!(
             lzcnt = cpu.lzcnt,
             avx2 = cpu.avx2,
-            f16c = cpu.f16c,
             bmi1 = cpu.bmi1,
             bmi2 = cpu.bmi2,
             fma = cpu.fma,
