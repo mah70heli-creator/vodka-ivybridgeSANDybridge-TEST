@@ -752,6 +752,7 @@ fn writable_end(at: u64) -> Option<u64> {
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
     if info.State != MEM_COMMIT
+        || info.Protect & PAGE_GUARD != 0
         || !matches!(
             protect & 0xff,
             PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY
