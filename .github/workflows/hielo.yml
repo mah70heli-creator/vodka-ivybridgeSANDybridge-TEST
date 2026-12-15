@@ -1,0 +1,80 @@
+name: Hielo - VODKA Sandy Bridge build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/f16c-sandybridge
+    paths:
+      - "apps/**"
+      - "crates/**"
+      - "shaders/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/hielo.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hielo-vodka-sandybridge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test VODKA for Sandy Bridge
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Check out VODKA
+        uses: actions/checkout@v4
+
+      - name: Install repository Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Show toolchain and DXC
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter dxc.exe -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\dxc.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $dxc) { throw "DXC was not found in the Windows SDK." }
+          "DXC=$($dxc.FullName)" >> $env:GITHUB_ENV
+          Write-Host "Using $($dxc.FullName)"
+
+      - name: Build VODKA with Sandy Bridge CPU baseline
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
+          VODKA_BUILD_ID: hielo-${{ github.sha }}
+        run: cargo build --locked --release -p larp
+
+      - name: Run loader tests
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
+        run: cargo test --locked --release -p larp-loader
+
+      - name: Verify executable identity
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "target/release/vodka.exe")) {
+            throw "Expected VODKA executable target/release/vodka.exe was not produced."
+          }
+          & target/release/vodka.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "VODKA executable failed its version smoke test." }
+
+      - name: Upload VODKA executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-sandybridge-i7-2700k
+          path: target/release/vodka.exe
+          if-no-files-found: error
+          retention-days: 14
