@@ -1077,7 +1077,96 @@ fn emit_translated_ins(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) 
     }
 }
 
-/// F16C conversion helpers used by near code-cave stubs. Keeping the scalar
+/// Finds a 5-byte `0xCC` inter-function alignment padding cave within `rel8`
+/// reach of `patch_va + 2`. Requires the byte immediately preceding the cave
+/// to also be `0xCC` so single-byte `int3` assertion traps are never touched.
+fn find_cc_cave(
+    sec_va: u64,
+    sec_bytes: &[u8],
+    patch_va: u64,
+    branch_targets: &HashSet<u64>,
+    claimed_caves: &mut HashSet<u64>,
+) -> Option<u64> {
+    if sec_bytes.len() < 6 {
+        return None;
+    }
+    let after_short = patch_va.checked_add(2)?;
+    let min_va = after_short.saturating_sub(128).max(sec_va + 1);
+    let max_va = after_short
+        .saturating_add(127)
+        .min(sec_va + sec_bytes.len() as u64 - 5);
+    if min_va > max_va {
+        return None;
+    }
+    for cave_va in min_va..=max_va {
+        let off = (cave_va - sec_va) as usize;
+        if sec_bytes[off - 1] != 0xCC {
+            continue;
+        }
+        if sec_bytes[off..off + 5] != [0xCC; 5] {
+            continue;
+        }
+        if (0..5u64).any(|k| {
+            let a = cave_va + k;
+            branch_targets.contains(&a) || claimed_caves.contains(&a)
+        }) {
+            continue;
+        }
+        for k in 0..5u64 {
+            claimed_caves.insert(cave_va + k);
+        }
+        return Some(cave_va);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Low-level emission & relocation helpers
+// ---------------------------------------------------------------------------
+
+fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
+    let mut enc = Encoder::new(64);
+    let len = enc
+        .encode(ins, *cur_rip)
+        .map_err(|e| anyhow::anyhow!("encode {:?} at {cur_rip:#x}: {e:?}", ins.code()))?;
+    let bytes = enc.take_buffer();
+    debug_assert_eq!(len, bytes.len());
+    buf.extend_from_slice(&bytes);
+    *cur_rip += len as u64;
+    Ok(())
+}
+
+fn emit0(buf: &mut Vec<u8>, cur_rip: &mut u64, code: Code) -> Result<()> {
+    encode_into(buf, cur_rip, &Instruction::with(code))
+}
+
+macro_rules! emit {
+    ($buf:expr, $rip:expr, $code:expr) => {
+        encode_into($buf, $rip, &Instruction::with($code))?
+    };
+    ($buf:expr, $rip:expr, $code:expr, $a:expr) => {{
+        let ins = Instruction::with1($code, $a)
+            .map_err(|e| anyhow::anyhow!("with1 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr) => {{
+        let ins = Instruction::with2($code, $a, $b)
+            .map_err(|e| anyhow::anyhow!("with2 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr) => {{
+        let ins = Instruction::with3($code, $a, $b, $c)
+            .map_err(|e| anyhow::anyhow!("with3 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
+        let ins = Instruction::with4($code, $a, $b, $c, $d)
+            .map_err(|e| anyhow::anyhow!("with4 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+}
+
+// F16C conversion helpers used by near code-cave stubs. Keeping the scalar
 // conversion out of the VEH path avoids one Windows exception per conversion.
 #[derive(Clone, Copy)]
 enum F16CMode { NearestEven, Down, Up, TowardZero }
@@ -1281,94 +1370,6 @@ fn emit_f16c(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<
     Ok(())
 }
 
-// Finds a 5-byte `0xCC` inter-function alignment padding cave within `rel8`
-/// reach of `patch_va + 2`. Requires the byte immediately preceding the cave
-/// to also be `0xCC` so single-byte `int3` assertion traps are never touched.
-fn find_cc_cave(
-    sec_va: u64,
-    sec_bytes: &[u8],
-    patch_va: u64,
-    branch_targets: &HashSet<u64>,
-    claimed_caves: &mut HashSet<u64>,
-) -> Option<u64> {
-    if sec_bytes.len() < 6 {
-        return None;
-    }
-    let after_short = patch_va.checked_add(2)?;
-    let min_va = after_short.saturating_sub(128).max(sec_va + 1);
-    let max_va = after_short
-        .saturating_add(127)
-        .min(sec_va + sec_bytes.len() as u64 - 5);
-    if min_va > max_va {
-        return None;
-    }
-    for cave_va in min_va..=max_va {
-        let off = (cave_va - sec_va) as usize;
-        if sec_bytes[off - 1] != 0xCC {
-            continue;
-        }
-        if sec_bytes[off..off + 5] != [0xCC; 5] {
-            continue;
-        }
-        if (0..5u64).any(|k| {
-            let a = cave_va + k;
-            branch_targets.contains(&a) || claimed_caves.contains(&a)
-        }) {
-            continue;
-        }
-        for k in 0..5u64 {
-            claimed_caves.insert(cave_va + k);
-        }
-        return Some(cave_va);
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
-// Low-level emission & relocation helpers
-// ---------------------------------------------------------------------------
-
-fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
-    let mut enc = Encoder::new(64);
-    let len = enc
-        .encode(ins, *cur_rip)
-        .map_err(|e| anyhow::anyhow!("encode {:?} at {cur_rip:#x}: {e:?}", ins.code()))?;
-    let bytes = enc.take_buffer();
-    debug_assert_eq!(len, bytes.len());
-    buf.extend_from_slice(&bytes);
-    *cur_rip += len as u64;
-    Ok(())
-}
-
-fn emit0(buf: &mut Vec<u8>, cur_rip: &mut u64, code: Code) -> Result<()> {
-    encode_into(buf, cur_rip, &Instruction::with(code))
-}
-
-macro_rules! emit {
-    ($buf:expr, $rip:expr, $code:expr) => {
-        encode_into($buf, $rip, &Instruction::with($code))?
-    };
-    ($buf:expr, $rip:expr, $code:expr, $a:expr) => {{
-        let ins = Instruction::with1($code, $a)
-            .map_err(|e| anyhow::anyhow!("with1 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr) => {{
-        let ins = Instruction::with2($code, $a, $b)
-            .map_err(|e| anyhow::anyhow!("with2 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr) => {{
-        let ins = Instruction::with3($code, $a, $b, $c)
-            .map_err(|e| anyhow::anyhow!("with3 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
-        let ins = Instruction::with4($code, $a, $b, $c, $d)
-            .map_err(|e| anyhow::anyhow!("with4 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-}
 
 fn emit_jmp_abs(buf: &mut Vec<u8>, cur_rip: &mut u64, target: u64) -> Result<()> {
     let ins = Instruction::with_branch(Code::Jmp_rel32_64, target)
