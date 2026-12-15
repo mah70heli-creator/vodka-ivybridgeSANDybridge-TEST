@@ -164,6 +164,7 @@ mod tests {
                             matches!(
                                 f,
                                 CpuidFeature::AVX2
+                                    | CpuidFeature::F16C
                                     | CpuidFeature::BMI1
                                     | CpuidFeature::BMI2
                                     | CpuidFeature::FMA
