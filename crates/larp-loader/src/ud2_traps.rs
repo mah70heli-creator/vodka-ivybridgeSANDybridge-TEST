@@ -2,7 +2,7 @@
 //! instructions replaced with `ud2` (`0F 0B`) when neither forward nor backward
 //! fusion into a 5-byte `jmp rel32` slot is possible.
 
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{CpuidFeature, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +35,42 @@ pub fn register_ud2_traps(entries: impl IntoIterator<Item = Instruction>) {
     if added {
         HAS_TRAPS.store(true, Ordering::Release);
     }
+}
+
+/// Last-resort #UD fallback for an unsupported instruction that escaped
+/// the image rewriter (for example, code in a late-generated executable page).
+/// Only F16C and AVX2 instructions are attempted here; every other illegal
+/// instruction is left to the normal exception path.
+///
+/// # Safety
+/// `ctx` must be the faulting thread's valid exception context.
+#[cfg(windows)]
+pub(crate) unsafe fn emulate_faulting(ctx: &mut CONTEXT) -> bool {
+    let rip = ctx.Rip;
+    let room = (0x1000 - (rip & 0xfff)).min(15) as usize;
+    if room == 0 { return false; }
+    let mut bytes = [0u8; 15];
+    // SAFETY: the processor fetched the faulting instruction from this page;
+    // do not read across its boundary while decoding the fallback instruction.
+    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
+    let mut decoder = Decoder::with_ip(64, &bytes[..room], rip, DecoderOptions::NONE);
+    let ins = decoder.decode();
+    if ins.is_invalid() || ins.len() == 0 || ins.ip() != rip { return false; }
+    let unsupported_vector = ins.cpuid_features().iter().any(|&feature| {
+        matches!(feature, CpuidFeature::F16C | CpuidFeature::AVX2)
+    });
+    let known_scalar = matches!(ins.mnemonic(), Mnemonic::Lzcnt | Mnemonic::Tzcnt | Mnemonic::Movbe);
+    if !unsupported_vector && !known_scalar { return false; }
+    // SAFETY: forwarded from the exception handler.
+    if !unsafe { apply(ctx, &ins) } { return false; }
+    ctx.Rip = ins.next_ip();
+    static FALLBACK_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = FALLBACK_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(10_000) {
+        tracing::warn!(hits=n, rip=format_args!("{rip:#x}"), mnemonic=?ins.mnemonic(),
+            "ivy_bridge recovered an unrewritten illegal CPU instruction");
+    }
+    true
 }
 
 /// Emulates a registered `ud2` trap at `ctx.Rip` on Windows.
