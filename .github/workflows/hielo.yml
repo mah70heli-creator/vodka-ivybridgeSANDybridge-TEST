@@ -62,6 +62,12 @@ jobs:
           RUSTFLAGS: "-C target-cpu=sandybridge"
         run: cargo test --locked --release -p larp-loader
 
+      - name: Execute static F16C lowering on the AVX1 code path
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
+        run: cargo test --locked --release -p larp native_exec_f16c
+
       - name: Stage verified Direct3D 12 Agility SDK runtime
         shell: pwsh
         run: .\scripts\get-runtimes.ps1 -Destination .\target\release -Components D3D12
