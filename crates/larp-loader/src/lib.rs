@@ -26,7 +26,7 @@ mod console_insn;
 mod crash;
 mod parachute_guard;
 mod detour;
-#[cfg(any(windows, test))]
+#[cfg(test)]
 mod f16_soft;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
