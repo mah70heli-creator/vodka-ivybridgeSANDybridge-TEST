@@ -74,7 +74,13 @@ fn budget_mb(ram: Option<u64>) -> usize {
         Some(48..) => 768,
         Some(24..) => 512,
         Some(15..) => 192,
-        _ => 0,
+        // Keep a small decoded working set on 8–14 GiB hosts. These
+        // machines repeatedly revisit nearby compressed world blocks, and
+        // decoding the same zlib streams on every camera/asset refresh costs
+        // CPU time that should be available to the title and HDD streaming.
+        // 64 MiB is deliberately bounded so this does not crowd out the game.
+        Some(8..) => 64,
+        _ => 32,
     }
 }
 
@@ -506,7 +512,8 @@ pub(super) mod tests {
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
         cache.insert(key(3), Arc::new(vec![0; 9]), 8);
         assert!(cache.get(&key(1)).is_some());
-        assert_eq!(budget_mb(Some(8)), 0);
+        assert_eq!(budget_mb(Some(8)), 64);
+        assert_eq!(budget_mb(Some(7)), 32);
     }
 
     #[test]
