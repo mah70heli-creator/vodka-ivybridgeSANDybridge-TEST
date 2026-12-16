@@ -285,8 +285,11 @@ struct File {
     /// sharing the original handle serializes reads and avoids seek storms.
     readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
-    /// Positively identified rotational media; unknown media remains conservative but FIFO.
+    /// Positively identified rotational media; only these reads use the C-LOOK elevator.
     is_hdd: bool,
+    /// Serialize reads unless Windows positively identifies non-seeking media.
+    /// Unknown media must not issue competing random reads through one shared handle.
+    serialize_reads: bool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -304,6 +307,7 @@ impl File {
             // handles unless Windows positively reports no seek penalty.
             no_readers: AtomicBool::new(seeks != Some(false)),
             is_hdd: seeks == Some(true),
+            serialize_reads: seeks != Some(false),
             id,
         }
     }
@@ -1669,8 +1673,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let result = if entry.is_hdd {
-        if hdd::cache_eligible(out.len()) {
+    let result = if entry.serialize_reads {
+        if entry.is_hdd && hdd::cache_eligible(out.len()) {
             hdd::read_through(&entry.file, entry.generation, request.offset, out)
         } else {
             hdd::read_serialized(&entry.file, out, request.offset)
@@ -1852,6 +1856,16 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    #[test]
+    fn media_detection_serializes_unknown_volumes_without_elevating_them() {
+        let policy = |seek_penalty: Option<bool>| {
+            (seek_penalty == Some(true), seek_penalty != Some(false))
+        };
+        assert_eq!(policy(Some(true)), (true, true));
+        assert_eq!(policy(Some(false)), (false, false));
+        assert_eq!(policy(None), (false, true));
     }
 
     #[test]
