@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod hdd;
 mod inflate_cache;
 mod stats;
 mod store;
@@ -284,6 +285,8 @@ struct File {
     /// sharing the original handle serializes reads and avoids seek storms.
     readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
+    /// Positively identified rotational media; unknown media remains conservative but FIFO.
+    is_hdd: bool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -300,6 +303,7 @@ impl File {
             // Unknown media is treated like an HDD: don't create parallel
             // handles unless Windows positively reports no seek penalty.
             no_readers: AtomicBool::new(seeks != Some(false)),
+            is_hdd: seeks == Some(true),
             id,
         }
     }
@@ -521,6 +525,10 @@ struct Lane {
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
+    /// Last dispatched HDD file and end offset for the C-LOOK elevator.
+    elevator_head: Option<(usize, u64)>,
+    /// Consecutive front-of-queue skips; FIFO is forced after eight.
+    elevator_skips: u32,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started (with when they
@@ -814,7 +822,53 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let pick_idx = if lane.reads.len() > 1 {
+            let barrier = lane.statuses.front().map_or(u64::MAX, |&(seq, _)| seq);
+            let mut candidates = [hdd::Candidate {
+                seq: 0,
+                file_id: 0,
+                offset: 0,
+                is_hdd: false,
+            }; hdd::MAX_SCAN_WINDOW];
+            let mut count = 0usize;
+            for &(seq, ref request, _, _) in lane.reads.iter().take(hdd::MAX_SCAN_WINDOW) {
+                let file_id = request.source as usize;
+                let is_hdd = if request.options & MEMORY_SOURCE == 0 && !request.source.is_null() {
+                    // SAFETY: the queued request retains its file object until completion.
+                    unsafe { &*(request.source as *const Instance<File>) }.state.is_hdd
+                } else {
+                    false
+                };
+                candidates[count] = hdd::Candidate {
+                    seq,
+                    file_id,
+                    offset: request.offset,
+                    is_hdd,
+                };
+                count += 1;
+            }
+            hdd::pick_next_index(
+                &candidates[..count],
+                barrier,
+                lane.elevator_head,
+                lane.elevator_skips,
+            )
+        } else {
+            0
+        };
+        let (seq, request, queued, into) = lane.reads.remove(pick_idx)?;
+        if pick_idx > 0 {
+            lane.elevator_skips = lane.elevator_skips.saturating_add(1);
+        } else {
+            lane.elevator_skips = 0;
+        }
+        if request.options & MEMORY_SOURCE == 0 && !request.source.is_null() {
+            lane.elevator_head = Some((
+                request.source as usize,
+                request.offset.saturating_add(u64::from(request.source_size)),
+            ));
+        }
+
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -893,6 +947,8 @@ impl Lane {
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
+            elevator_head: None,
+            elevator_skips: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
@@ -1615,12 +1671,22 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let owned = entry.reader();
-    let file = owned.as_ref().unwrap_or(&entry.file);
-    let result = read_exact_at(file, out, request.offset);
-    if let Some(reader) = owned {
-        entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
-    }
+    let result = if entry.is_hdd {
+        if hdd::cache_eligible(out.len()) {
+            hdd::read_through(&entry.file, entry.generation, request.offset, out)
+        } else {
+            hdd::read_serialized(&entry.file, out, request.offset)
+        }
+        .map_err(|error| (0, from_win32(&error)))
+    } else {
+        let owned = entry.reader();
+        let file = owned.as_ref().unwrap_or(&entry.file);
+        let result = read_exact_at(file, out, request.offset);
+        if let Some(reader) = owned {
+            entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        }
+        result
+    };
     result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
 }
 
