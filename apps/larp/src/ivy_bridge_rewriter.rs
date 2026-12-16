@@ -3760,6 +3760,94 @@ mod tests {
     }
 
     #[test]
+    fn native_exec_f16c_ps2ph_lowering() {
+        let bytes = [0xC4, 0xE3, 0x79, 0x1D, 0xF0, 0x03];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
+        let ins = decoder.decode();
+        assert_eq!(ins.mnemonic(), Mnemonic::Vcvtps2ph);
+
+        let source = [1.0f32, -2.0, 1.5, 65504.0];
+        let mut output = [0xA5u8; 16];
+        unsafe {
+            run_jit(
+                |buf, rip| {
+                    emit!(
+                        buf,
+                        rip,
+                        Code::VEX_Vmovups_xmm_xmmm128,
+                        Register::XMM0,
+                        mem_base_disp(Register::RCX, 0)
+                    );
+                    encode_into(buf, rip, &ins)?;
+                    emit!(
+                        buf,
+                        rip,
+                        Code::VEX_Vmovups_xmmm128_xmm,
+                        mem_base_disp(Register::RDX, 0),
+                        Register::XMM6
+                    );
+                    emit0(buf, rip, Code::Retnq)
+                },
+                |code| {
+                    let f: extern "C" fn(*const f32, *mut u8) = std::mem::transmute(code);
+                    f(source.as_ptr(), output.as_mut_ptr());
+                },
+            );
+        }
+
+        let expected = [
+            0x00, 0x3c, // 1.0
+            0x00, 0xc0, // -2.0
+            0x00, 0x3e, // 1.5
+            0xff, 0x7b, // 65504.0
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn native_exec_f16c_ph2ps_lowering() {
+        let bytes = [0xC4, 0xE2, 0x79, 0x13, 0xC1];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
+        let ins = decoder.decode();
+        assert_eq!(ins.mnemonic(), Mnemonic::Vcvtph2ps);
+
+        let source = [0x3c00u16, 0xc000, 0x3e00, 0x7c00, 0, 0, 0, 0];
+        let mut output = [0.0f32; 4];
+        unsafe {
+            run_jit(
+                |buf, rip| {
+                    emit!(
+                        buf,
+                        rip,
+                        Code::VEX_Vmovups_xmm_xmmm128,
+                        Register::XMM1,
+                        mem_base_disp(Register::RCX, 0)
+                    );
+                    encode_into(buf, rip, &ins)?;
+                    emit!(
+                        buf,
+                        rip,
+                        Code::VEX_Vmovups_xmmm128_xmm,
+                        mem_base_disp(Register::RDX, 0),
+                        Register::XMM0
+                    );
+                    emit0(buf, rip, Code::Retnq)
+                },
+                |code| {
+                    let f: extern "C" fn(*const u16, *mut f32) = std::mem::transmute(code);
+                    f(source.as_ptr(), output.as_mut_ptr());
+                },
+            );
+        }
+
+        assert_eq!(output[0].to_bits(), 1.0f32.to_bits());
+        assert_eq!(output[1].to_bits(), (-2.0f32).to_bits());
+        assert_eq!(output[2].to_bits(), 1.5f32.to_bits());
+        assert_eq!(output[3], f32::INFINITY);
+    }
+
+    #[test]
     fn in_place_128_bit_broadcasts_lower_to_avx1() {
         for (bytes, expected) in [
             (&[0xC4, 0xE2, 0x79, 0x18, 0xC1][..], Mnemonic::Vpshufd),
