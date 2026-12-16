@@ -1,0 +1,54 @@
+name: Sandy Bridge Windows build
+
+on:
+  push:
+    branches:
+      - feature/f16c-sandybridge
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandybridge-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build VODKA for Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+          rustup show
+
+      - name: Compile release executable
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
+        run: cargo build --locked --release -p larp
+
+      - name: Run loader unit tests
+        run: cargo test --locked --release -p larp-loader
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-windows-x64-sandybridge-f16c
+          path: target/release/vodka.exe
+          if-no-files-found: error
+          retention-days: 14

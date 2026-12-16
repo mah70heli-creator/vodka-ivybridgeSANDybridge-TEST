@@ -52,10 +52,8 @@ const TIER_NO_DEPTH_OTHER: u8 = 3;
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadNoDepthMode {
-    /// Default on native Windows: preload previously drawn/bake/cull pipelines
-    /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
-    /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
-    /// RAM/commit headroom drops below the safety floor.
+    /// Fast default: preload only previously drawn, bake, and culling pipelines.
+    /// Unseen graphics compile on demand, reducing startup delay and memory use.
     Auto,
     /// Preload `drawn` + all `graphics_no_depth` (~73k PSOs, ~2 min startup)
     /// guarded by the 4 GiB RAM floor (`force` lowers floor to 1.5 GiB).
@@ -68,12 +66,10 @@ enum PreloadNoDepthMode {
     Off,
 }
 
-fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
-        PreloadNoDepthMode::Drawn
-    } else {
-        PreloadNoDepthMode::Auto
-    };
+fn parse_preload_no_depth_mode(val: Option<&str>, _on_wine: bool) -> PreloadNoDepthMode {
+    // Keep startup short on every host: only previously drawn, bake, and
+    // culling pipelines are preloaded. Unseen graphics compile on demand.
+    let default = PreloadNoDepthMode::Drawn;
     let Some(raw) = val else {
         return default;
     };
@@ -82,7 +78,11 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
         return default;
     }
     match s.as_str() {
-        "auto" | "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => {
+        // Older launchers set "auto" by default. On this low-memory target
+        // that queues tens of thousands of unseen shadow PSOs and needlessly
+        // prolongs startup; treat it as the short, drawn-only policy.
+        "auto" => PreloadNoDepthMode::Drawn,
+        "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => {
             PreloadNoDepthMode::Auto
         }
         "all" => PreloadNoDepthMode::All,
@@ -767,6 +767,16 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Fast startup/render mode: ordinary graphics draws never hold up the title
+/// while their host PSOs compile. Compute and culling pipelines still wait.
+static FAST_RENDER: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn toggle_fast_render() -> bool {
+    let enabled = !FAST_RENDER.fetch_xor(true, Ordering::AcqRel);
+    tracing::warn!(enabled, "VODKA fast-render mode toggled");
+    enabled
+}
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
@@ -809,6 +819,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
+    // Fast render skips waits only for ordinary graphics. Compute, culling,
+    // and lasting work remain mandatory.
+    let essential = p.computes() || p.lasting() || p.shaders.iter().any(|shader| shader.cull);
+    if FAST_RENDER.load(Ordering::Acquire) && !essential {
+        return None;
+    }
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
     } else if waits_for_all() {
@@ -1355,11 +1371,24 @@ fn queue(p: &Arc<Pending>) {
 
 /// Lazy mode skips replay of the full creation list. Still prepare the
 /// pipelines a cutscene cannot afford to wait on during its first shots.
+/// Sandy Bridge builds default to this mode: compiling the full historical
+/// PSO list before entering the world can keep low-memory, 4-core hosts on
+/// the loading screen for minutes. Set LARP_LAZY_PIPELINES=0 to opt out.
+fn lazy_pipelines_from(val: Option<&str>, default: bool) -> bool {
+    match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => default,
+    }
+}
+
 fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_LAZY_PIPELINES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        let val = std::env::var("LARP_LAZY_PIPELINES").ok();
+        // The VODKA Sandy Bridge workflow compiles with target-cpu=sandybridge,
+        // which has no AVX2. Keep full-list preloading available on newer builds.
+        lazy_pipelines_from(val.as_deref(), !cfg!(target_feature = "avx2"))
     })
 }
 
@@ -1971,13 +2000,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`). Keep two workers on an 8-thread Sandy Bridge host so
+/// the pipeline backlog continues draining after startup; larger hosts scale
+/// to three. Overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = (logical / 4).clamp(2, 3);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -2616,6 +2646,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lazy_pipeline_startup_defaults_on_for_sandy_bridge_and_can_be_overridden() {
+        assert!(lazy_pipelines_from(None, true));
+        assert!(!lazy_pipelines_from(None, false));
+        for value in ["0", "off", "false", "no"] {
+            assert!(!lazy_pipelines_from(Some(value), true), "{value}");
+        }
+        for value in ["1", "on", "true", "yes"] {
+            assert!(lazy_pipelines_from(Some(value), false), "{value}");
+        }
+    }
+
+    #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
         assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
         assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
@@ -3008,10 +3050,11 @@ mod tests {
 
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
-        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
         assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
+        assert_eq!(parse_preload_no_depth_mode(Some("auto"), false), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false), PreloadNoDepthMode::Auto);
         assert_eq!(parse_preload_no_depth_mode(Some("drawn"), false), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("0"), false), PreloadNoDepthMode::Off);

@@ -519,6 +519,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     {
         return -1;
     }
+    // A UD2 patch is the normal route. Also decode the original instruction
+    // on #UD as a safety net for code paths that escaped static image rewriting.
+    // SAFETY: the fallback reads only the faulting instruction's executable page.
+    if unsafe { crate::ud2_traps::emulate_faulting(ctx) } {
+        return -1;
+    }
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
@@ -751,7 +757,12 @@ fn writable_end(at: u64) -> Option<u64> {
     }
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
-    if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
+    if info.State != MEM_COMMIT
+        || info.Protect & PAGE_GUARD != 0
+        || !matches!(
+            protect & 0xff,
+            PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY
+        )
     {
         return None;
     }
@@ -763,6 +774,36 @@ fn writable_end(at: u64) -> Option<u64> {
         r.set(regions);
     });
     Some(end)
+}
+
+/// Whether the complete destination range is writable, for software-emulated
+/// instructions that store to memory. The region lookup is cached per thread.
+#[cfg(windows)]
+pub(crate) fn writable_range(at: u64, len: usize) -> bool {
+    let Some(end) = at.checked_add(len as u64) else { return false };
+    len != 0 && writable_end(at).is_some_and(|region_end| end <= region_end)
+}
+
+/// Whether the complete source range is readable, including execute-readable
+/// and copy-on-write pages. Used before software emulation reads a memory operand.
+#[cfg(windows)]
+pub(crate) fn readable_range(at: u64, len: usize) -> bool {
+    let Some(end) = at.checked_add(len as u64) else { return false };
+    if len == 0 { return false; }
+    let Some(info) = query(at) else { return false };
+    let protect = info.Protect;
+    let base_protect = protect & 0xff;
+    let readable = matches!(
+        base_protect,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    );
+    let region_end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+    info.State == MEM_COMMIT && protect & PAGE_GUARD == 0 && readable && end <= region_end
 }
 
 /// Whether the page after the one holding `rip` is readable, asked once per

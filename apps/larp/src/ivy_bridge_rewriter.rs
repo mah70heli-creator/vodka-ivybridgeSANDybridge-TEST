@@ -1,8 +1,6 @@
-//! Static binary translator for pre-Haswell Intel CPUs (such as Ivy Bridge
-//! Core i5-3570K) and Sandy Bridge (Core i7-2700K) that support AVX1 / SSE4.2 /
-//! POPCNT / AES / PCLMULQDQ but lack AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT.
-//! F16C (Ivy Bridge and newer only) is software-emulated through `ud2` traps
-//! (`larp-loader/src/ud2_traps.rs`) when the host lacks it.
+//! Static binary translator for Ivy Bridge and Sandy Bridge Intel CPUs.
+//! AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT are lowered to older instructions;
+//! F16C is software-emulated through registered UD2 traps when the host lacks it.
 
 use anyhow::{Context, Result, bail};
 use iced_x86::{
@@ -12,6 +10,34 @@ use iced_x86::{
 use larp_loader::{CodeSlab, LoadedImage, patch_code, register_ud2_traps};
 use larp_pe::ImageInfo;
 use std::collections::{BTreeMap, HashSet};
+
+// Declare before every helper that emits translated instructions.
+macro_rules! emit {
+    ($buf:expr, $rip:expr, $code:expr) => {
+        encode_into($buf, $rip, &Instruction::with($code))?
+    };
+    ($buf:expr, $rip:expr, $code:expr, $a:expr) => {{
+        let ins = Instruction::with1($code, $a)
+            .map_err(|e| anyhow::anyhow!("with1 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr) => {{
+        let ins = Instruction::with2($code, $a, $b)
+            .map_err(|e| anyhow::anyhow!("with2 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr) => {{
+        let ins = Instruction::with3($code, $a, $b, $c)
+            .map_err(|e| anyhow::anyhow!("with3 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
+        let ins = Instruction::with4($code, $a, $b, $c, $d)
+            .map_err(|e| anyhow::anyhow!("with4 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+}
+
 
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const SLAB_CAP: usize = 16 * 1024 * 1024;
@@ -939,7 +965,31 @@ fn encode_fits(ins: &Instruction, ip: u64, max_len: usize) -> Option<Vec<u8>> {
 /// behavior and width) so they patch completely in-place with zero overhead.
 fn try_in_place_avx1(ins: &Instruction) -> Option<Instruction> {
     let m = ins.mnemonic();
+
+    // Kapemero's Sandy Bridge patch identifies two 128-bit broadcasts that
+    // have exact AVX1 equivalents. Lower them before the general trampoline
+    // planner so these hot instructions need neither a code cave nor a VEH
+    // round-trip. The 32-bit broadcast is a zero-control VPSHUFD; the 64-bit
+    // broadcast is VMOVDDUP. Both preserve the complete XMM result.
+    if matches!(m, Mnemonic::Vbroadcastss | Mnemonic::Vpbroadcastd)
+        && ins.op0_register().is_xmm()
+        && ins.op1_kind() == OpKind::Register
+    {
+        return Instruction::with3(
+            Code::VEX_Vpshufd_xmm_xmmm128_imm8,
+            ins.op0_register(),
+            ins.op1_register(),
+            0u32,
+        )
+        .ok();
+    }
+
     let code = match m {
+        Mnemonic::Vpbroadcastq
+            if ins.op0_register().is_xmm() && ins.op1_kind() == OpKind::Register =>
+        {
+            Code::VEX_Vmovddup_xmm_xmmm64
+        }
         Mnemonic::Vextracti128 => Code::VEX_Vextractf128_xmmm128_ymm_imm8,
         Mnemonic::Vinserti128 => Code::VEX_Vinsertf128_ymm_ymm_xmmm128_imm8,
         Mnemonic::Vperm2i128 => Code::VEX_Vperm2f128_ymm_ymm_ymmm256_imm8,
@@ -1094,31 +1144,6 @@ fn emit0(buf: &mut Vec<u8>, cur_rip: &mut u64, code: Code) -> Result<()> {
     encode_into(buf, cur_rip, &Instruction::with(code))
 }
 
-macro_rules! emit {
-    ($buf:expr, $rip:expr, $code:expr) => {
-        encode_into($buf, $rip, &Instruction::with($code))?
-    };
-    ($buf:expr, $rip:expr, $code:expr, $a:expr) => {{
-        let ins = Instruction::with1($code, $a)
-            .map_err(|e| anyhow::anyhow!("with1 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr) => {{
-        let ins = Instruction::with2($code, $a, $b)
-            .map_err(|e| anyhow::anyhow!("with2 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr) => {{
-        let ins = Instruction::with3($code, $a, $b, $c)
-            .map_err(|e| anyhow::anyhow!("with3 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
-        let ins = Instruction::with4($code, $a, $b, $c, $d)
-            .map_err(|e| anyhow::anyhow!("with4 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-}
 
 fn emit_jmp_abs(buf: &mut Vec<u8>, cur_rip: &mut u64, target: u64) -> Result<()> {
     let ins = Instruction::with_branch(Code::Jmp_rel32_64, target)
@@ -3124,7 +3149,7 @@ mod tests {
         bmi2: false,
         fma: false,
         movbe: false,
-        f16c: true,
+        f16c: false,
         clwb: false,
         clzero: false,
         monitorx: false,
@@ -3208,6 +3233,29 @@ mod tests {
         let res = invoke(page);
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
         res
+    }
+
+    #[test]
+    fn in_place_128_bit_broadcasts_lower_to_avx1() {
+        for (bytes, expected) in [
+            (&[0xC4, 0xE2, 0x79, 0x18, 0xC1][..], Mnemonic::Vpshufd),
+            (&[0xC4, 0xE2, 0x79, 0x58, 0xC1][..], Mnemonic::Vpshufd),
+            (&[0xC4, 0xE2, 0x79, 0x59, 0xC1][..], Mnemonic::Vmovddup),
+        ] {
+            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
+            let original = decoder.decode();
+            assert!(!original.is_invalid());
+            let lowered = try_in_place_avx1(&original).expect("AVX1 equivalent");
+            assert_eq!(lowered.mnemonic(), expected);
+
+            let encoded = encode_fits(&lowered, original.ip(), original.len())
+                .expect("same-length AVX1 encoding");
+            let mut check = Decoder::with_ip(64, &encoded, original.ip(), DecoderOptions::NONE);
+            let decoded = check.decode();
+            assert!(!decoded.is_invalid());
+            assert_eq!(decoded.mnemonic(), expected);
+            assert!(!is_unsupported(&decoded, &IVY_CPU));
+        }
     }
 
     #[test]

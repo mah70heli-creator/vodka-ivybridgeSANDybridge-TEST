@@ -26,6 +26,8 @@ mod console_insn;
 mod crash;
 mod parachute_guard;
 mod detour;
+#[cfg(any(windows, test))]
+mod f16_soft;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
 mod hooks;
@@ -40,8 +42,6 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
-#[cfg(any(windows, test))]
-mod f16_soft;
 mod ud2_traps;
 mod windows;
 

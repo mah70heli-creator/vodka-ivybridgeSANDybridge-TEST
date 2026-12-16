@@ -86,7 +86,7 @@ pub fn host_support() -> CpuSupport {
 }
 
 /// Translates unsupported CPU instructions (`LZCNT`, `AVX2`, `BMI1`, `BMI2`,
-/// `FMA`) in `image` to pre-Haswell compatible instructions if the host lacks
+/// `FMA`, `F16C`) in `image` to pre-Haswell compatible instructions if the host lacks
 /// any of them.
 ///
 /// # Safety
@@ -164,6 +164,7 @@ mod tests {
                             matches!(
                                 f,
                                 CpuidFeature::AVX2
+                                    | CpuidFeature::F16C
                                     | CpuidFeature::BMI1
                                     | CpuidFeature::BMI2
                                     | CpuidFeature::FMA
