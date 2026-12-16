@@ -3236,6 +3236,18 @@ mod tests {
     }
 
     #[test]
+    fn f16c_uses_registered_ud2_software_fallback() {
+        // Reproduce the VCVTPS2PH encoding seen in the Sandy Bridge crash log.
+        let bytes = [0xC4, 0xE3, 0x79, 0x1D, 0xF0, 0x03];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
+        let ins = decoder.decode();
+        assert!(!ins.is_invalid());
+        assert_eq!(ins.mnemonic(), Mnemonic::Vcvtps2ph);
+        assert!(is_unsupported(&ins, &IVY_CPU));
+        assert!(!can_translate(&ins), "F16C must use the software UD2 path, not a code cave");
+    }
+
+    #[test]
     fn in_place_128_bit_broadcasts_lower_to_avx1() {
         for (bytes, expected) in [
             (&[0xC4, 0xE2, 0x79, 0x18, 0xC1][..], Mnemonic::Vpshufd),
