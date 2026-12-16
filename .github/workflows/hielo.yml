@@ -66,7 +66,7 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: "-C target-cpu=sandybridge"
-        run: cargo test --locked --release -p larp native_exec_f16c
+        run: cargo test --locked --release -p larp f16c
 
       - name: Stage verified Direct3D 12 Agility SDK runtime
         shell: pwsh
