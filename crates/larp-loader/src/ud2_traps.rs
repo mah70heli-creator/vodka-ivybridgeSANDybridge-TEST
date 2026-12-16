@@ -2,6 +2,7 @@
 //! instructions replaced with `ud2` (`0F 0B`) when neither forward nor backward
 //! fusion into a 5-byte `jmp rel32` slot is possible.
 
+#[cfg(windows)]
 use crate::f16_soft::{f16_to_f32_bits, f32_to_f16_bits};
 use iced_x86::{CpuidFeature, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::collections::HashMap;
