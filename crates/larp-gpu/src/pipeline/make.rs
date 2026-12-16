@@ -2653,22 +2653,6 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn lazy_startup_defers_compute_only_when_dispatch_waits_are_unbounded() {
-        // With a fed watchdog, unused compute PSOs do not hold the loading
-        // barrier; their first dispatch waits for a complete pipeline.
-        assert!(!super::preload_on_creation(true, true, super::TIER_NONE, true));
-        assert!(!super::preload_on_creation(true, false, super::TIER_NONE, true));
-        assert!(super::preload_on_creation(true, false, super::TIER_DRAWN, true));
-
-        // Without an unbounded dispatch wait, keep eager compute preloading:
-        // wait_lasting() is budgeted and may not keep a one-shot dispatch.
-        assert!(super::preload_on_creation(true, true, super::TIER_NONE, false));
-
-        // Explicit non-lazy mode retains the old eager behavior.
-        assert!(super::preload_on_creation(false, true, super::TIER_NONE, false));
-    }
-
     use super::*;
 
     #[test]
@@ -2825,12 +2809,18 @@ mod tests {
     }
 
     #[test]
-    fn selective_startup_keeps_blocking_dispatches_and_draw_history() {
-        assert!(preload_on_creation(true, true, TIER_NONE));
-        assert!(preload_on_creation(true, false, TIER_DRAWN));
+    fn selective_startup_defers_compute_only_with_lossless_first_use_waits() {
+        // A watchdog-fed dispatch can wait until its compute PSO is made.
+        assert!(!preload_on_creation(true, true, TIER_NONE, true));
+        assert!(preload_on_creation(true, false, TIER_DRAWN, true));
+
+        // Without the watchdog, compute remains eager because its wait is bounded.
+        assert!(preload_on_creation(true, true, TIER_NONE, false));
+
+        // Unseen graphics are deferred in lazy mode; explicit eager mode is unchanged.
         for tier in [TIER_NONE, TIER_NO_DEPTH_SHADOW, TIER_NO_DEPTH_OTHER] {
-            assert!(!preload_on_creation(true, false, tier));
-            assert!(preload_on_creation(false, false, tier));
+            assert!(!preload_on_creation(true, false, tier, true));
+            assert!(preload_on_creation(false, false, tier, true));
         }
     }
 
