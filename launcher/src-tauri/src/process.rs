@@ -350,9 +350,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         !config::is_launcher_exe(&paths.larp_exe),
         "VODKA Executable is set to vodka-launcher.exe (the launcher itself). Select vodka.exe in Settings -> Game & Paths."
     );
-    if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
-        anyhow::bail!(reason);
-    }
+    // This Sandy Bridge compatibility build uses VODKA's instruction-translation
+    // path. Do not reject it using the upstream x86-64-v3 preflight marker;
+    // unsupported instructions are handled (or reported) by the runtime itself.
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
     child
