@@ -1,6 +1,6 @@
-//! Static binary translator for pre-Haswell Intel CPUs (such as Ivy Bridge
-//! Core i5-3570K) that support AVX1 / SSE4.2 / POPCNT / F16C / AES / PCLMULQDQ
-//! but lack AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT.
+//! Static binary translator for Ivy Bridge and Sandy Bridge Intel CPUs.
+//! AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT are lowered to older instructions;
+//! F16C is software-emulated through registered UD2 traps when the host lacks it.
 
 use anyhow::{Context, Result, bail};
 use iced_x86::{
