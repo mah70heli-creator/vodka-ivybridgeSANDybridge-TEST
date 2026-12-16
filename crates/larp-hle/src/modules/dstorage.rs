@@ -833,12 +833,10 @@ impl Lanes {
             let mut count = 0usize;
             for &(seq, ref request, _, _) in lane.reads.iter().take(hdd::MAX_SCAN_WINDOW) {
                 let file_id = request.source as usize;
-                let is_hdd = if request.options & MEMORY_SOURCE == 0 && !request.source.is_null() {
-                    // SAFETY: the queued request retains its file object until completion.
-                    unsafe { &*(request.source as *const Instance<File>) }.state.is_hdd
-                } else {
-                    false
-                };
+                let is_hdd = request.file_source().is_some_and(|file| {
+                    // SAFETY: file_source is a live file object retained by QueuedRequest.
+                    unsafe { &*file }.state.is_hdd
+                });
                 candidates[count] = hdd::Candidate {
                     seq,
                     file_id,
@@ -1082,7 +1080,7 @@ impl Request {
     /// Our file object for a file-backed request (`None` for memory sources,
     /// unsupported options that never dereference `source`, or null; larp #5461).
     fn file_source(&self) -> Option<*mut Instance<File>> {
-        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+        (self.options & !(ZLIB | BCPACK | PAGE_DESTINATION) == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
     }
 }
