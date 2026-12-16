@@ -1143,7 +1143,7 @@ fn emit_f16_to_f32_lane(
     emit!(buf, cur_rip, Code::Bsr_r32_rm32, Register::R9D, Register::R8D);
     emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::ECX, 23u32);
     emit!(buf, cur_rip, Code::Sub_rm32_r32, Register::ECX, Register::R9D);
-    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R8D);
+    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R8D, Register::CL);
     emit!(buf, cur_rip, Code::And_rm32_imm32, Register::R8D, 0x007f_ffffi32);
     emit!(buf, cur_rip, Code::Add_rm32_imm8, Register::R9D, 103i32);
     emit!(buf, cur_rip, Code::Shl_rm32_imm8, Register::R9D, 23u32);
@@ -1340,16 +1340,16 @@ fn emit_f32_to_f16_lane(
     emit!(buf, cur_rip, Code::Or_rm32_imm32, Register::EAX, 0x0080_0000i32);
     emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R8D, Register::EAX);
     emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::ECX, Register::R9D);
-    emit!(buf, cur_rip, Code::Shr_rm32_CL, Register::EAX);
+    emit!(buf, cur_rip, Code::Shr_rm32_CL, Register::EAX, Register::CL);
     emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::R9D, 1u32);
-    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R9D);
+    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R9D, Register::CL);
     emit!(buf, cur_rip, Code::Dec_rm32, Register::R9D);
     emit!(buf, cur_rip, Code::And_rm32_r32, Register::R9D, Register::R8D);
     emit!(buf, cur_rip, Code::Test_rm32_r32, Register::R9D, Register::R9D);
     let j_sub_no_round = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
     emit!(buf, cur_rip, Code::Dec_rm32, Register::ECX);
     emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::R10D, 1u32);
-    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R10D);
+    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R10D, Register::CL);
     emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::ECX, mode_mem);
     emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::ECX, 0i32);
     let j_sub_nearest = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
