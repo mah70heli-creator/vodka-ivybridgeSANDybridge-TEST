@@ -295,9 +295,14 @@ struct File {
     id: Option<store::FileId>,
 }
 
+fn media_read_policy(seeks: Option<bool>) -> (bool, bool) {
+    (seeks == Some(true), seeks != Some(false))
+}
+
 impl File {
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let (is_hdd, serialize_reads) = media_read_policy(seeks);
         Self {
             generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
             length: file.metadata().ok().map(|m| m.len()),
@@ -306,8 +311,8 @@ impl File {
             // Unknown media is treated like an HDD: don't create parallel
             // handles unless Windows positively reports no seek penalty.
             no_readers: AtomicBool::new(seeks != Some(false)),
-            is_hdd: seeks == Some(true),
-            serialize_reads: seeks != Some(false),
+            is_hdd,
+            serialize_reads,
             id,
         }
     }
@@ -1860,12 +1865,9 @@ mod queue_tests {
 
     #[test]
     fn media_detection_serializes_unknown_volumes_without_elevating_them() {
-        let policy = |seek_penalty: Option<bool>| {
-            (seek_penalty == Some(true), seek_penalty != Some(false))
-        };
-        assert_eq!(policy(Some(true)), (true, true));
-        assert_eq!(policy(Some(false)), (false, false));
-        assert_eq!(policy(None), (false, true));
+        assert_eq!(media_read_policy(Some(true)), (true, true));
+        assert_eq!(media_read_policy(Some(false)), (false, false));
+        assert_eq!(media_read_policy(None), (false, true));
     }
 
     #[test]
