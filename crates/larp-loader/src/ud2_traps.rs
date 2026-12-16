@@ -112,12 +112,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> bool {
 
 #[cfg(windows)]
 unsafe fn apply(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
+    // Keep the Sandy Bridge-specific F16C fallback outside the main match.
+    // The upstream base already has a generic F16C match arm; placing this
+    // first avoids duplicate match arms when this branch is merged.
+    if matches!(ins.mnemonic(), Mnemonic::Vcvtph2ps | Mnemonic::Vcvtps2ph) {
+        return match ins.mnemonic() {
+            Mnemonic::Vcvtph2ps => unsafe { emulate_vcvtph2ps(ctx, ins) },
+            Mnemonic::Vcvtps2ph => unsafe { emulate_vcvtps2ph(ctx, ins) },
+            _ => false,
+        };
+    }
     match ins.mnemonic() {
         Mnemonic::Lzcnt => emulate_zcnt(ctx, ins, true),
         Mnemonic::Tzcnt => emulate_zcnt(ctx, ins, false),
         Mnemonic::Movbe => unsafe { emulate_movbe(ctx, ins) },
-        Mnemonic::Vcvtph2ps => unsafe { emulate_vcvtph2ps(ctx, ins) },
-        Mnemonic::Vcvtps2ph => unsafe { emulate_vcvtps2ph(ctx, ins) },
         Mnemonic::Vpmovmskb => emulate_vpmovmskb(ctx, ins),
         Mnemonic::Vpaddb
         | Mnemonic::Vpaddw
