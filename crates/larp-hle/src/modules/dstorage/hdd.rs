@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub const MAX_SCAN_WINDOW: usize = 32;
@@ -143,6 +144,32 @@ impl Cache {
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 static HDD_READ_LOCK: Mutex<()> = Mutex::new(());
 
+// Low-cost counters make real HDD behavior measurable in launcher.log.
+static READ_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static PHYSICAL_READS: AtomicU64 = AtomicU64::new(0);
+static PHYSICAL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn report_read(hit: bool, physical_bytes: usize) {
+    if hit {
+        CACHE_HITS.fetch_add(1, Relaxed);
+    }
+    if physical_bytes > 0 {
+        PHYSICAL_READS.fetch_add(1, Relaxed);
+        PHYSICAL_BYTES.fetch_add(physical_bytes as u64, Relaxed);
+    }
+    let requests = READ_REQUESTS.fetch_add(1, Relaxed) + 1;
+    if requests % 1024 == 0 {
+        tracing::info!(
+            requests,
+            cache_hits = CACHE_HITS.load(Relaxed),
+            physical_reads = PHYSICAL_READS.load(Relaxed),
+            physical_mb = PHYSICAL_BYTES.load(Relaxed) >> 20,
+            "dstorage: HDD read-cache stats"
+        );
+    }
+}
+
 fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(Cache::new()))
 }
@@ -169,6 +196,7 @@ fn read_some_at(file: &File, mut out: &mut [u8], mut offset: u64) -> io::Result<
 pub fn read_serialized(file: &File, out: &mut [u8], offset: u64) -> io::Result<()> {
     let _disk = disk_guard();
     let n = read_some_at(file, out, offset)?;
+    report_read(false, n);
     if n == out.len() {
         Ok(())
     } else {
@@ -198,7 +226,10 @@ pub fn read_through(
             c.copy(key, in_slab, &mut out[total..total + count])
         };
         let copied = match copied {
-            Some(n) => n,
+            Some(n) => {
+                report_read(true, 0);
+                n
+            }
             None => {
                 let _disk = disk_guard();
                 let hit = {
@@ -210,6 +241,7 @@ pub fn read_through(
                 } else {
                     let mut bytes = vec![0u8; SLAB_SIZE];
                     let valid = read_some_at(file, &mut bytes, slab * SLAB_SIZE as u64)?;
+                    report_read(false, valid);
                     let n = if in_slab >= valid { 0 } else {
                         let n = count.min(valid - in_slab);
                         out[total..total + n].copy_from_slice(&bytes[in_slab..in_slab + n]);
