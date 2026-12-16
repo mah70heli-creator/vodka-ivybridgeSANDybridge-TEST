@@ -3775,6 +3775,9 @@ mod tests {
         let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
         let ins = decoder.decode();
         assert_eq!(ins.mnemonic(), Mnemonic::Vcvtps2ph);
+        // F0 encodes ModRM.reg=XMM6 as source and ModRM.r/m=XMM0 as destination.
+        assert_eq!(ins.op0_register(), Register::XMM0);
+        assert_eq!(ins.op1_register(), Register::XMM6);
 
         let source = [1.0f32, -2.0, 1.5, 65504.0];
         let mut output = [0xA5u8; 16];
@@ -3785,7 +3788,7 @@ mod tests {
                         buf,
                         rip,
                         Code::VEX_Vmovups_xmm_xmmm128,
-                        Register::XMM0,
+                        Register::XMM6,
                         mem_base_disp(Register::RCX, 0)
                     );
                     encode_into(buf, rip, &ins)?;
@@ -3794,7 +3797,7 @@ mod tests {
                         rip,
                         Code::VEX_Vmovups_xmmm128_xmm,
                         mem_base_disp(Register::RDX, 0),
-                        Register::XMM6
+                        Register::XMM0
                     );
                     emit0(buf, rip, Code::Retnq)
                 },
