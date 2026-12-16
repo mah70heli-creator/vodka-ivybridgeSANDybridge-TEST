@@ -69,6 +69,12 @@ jobs:
           RUSTFLAGS: "-C target-cpu=sandybridge"
         run: cargo test --locked --release -p larp f16c
 
+      - name: Test bounded DStorage decode cache
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
+        run: cargo test --locked --release -p larp-hle inflate_cache
+
       - name: Stage verified Direct3D 12 Agility SDK runtime
         shell: pwsh
         run: .\scripts\get-runtimes.ps1 -Destination .\target\release -Components D3D12
