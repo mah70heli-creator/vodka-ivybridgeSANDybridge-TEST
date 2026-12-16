@@ -255,7 +255,7 @@ mod tests {
             Candidate { seq: 2, file_id: 7, offset: 1200, is_hdd: true },
             Candidate { seq: 3, file_id: 7, offset: 100, is_hdd: true },
         ];
-        assert_eq!(pick_next_index(&candidates, u64::MAX, Some((7, 850)), 0), 1);
+        assert_eq!(pick_next_index(&candidates, u64::MAX, Some((7, 950)), 0), 1);
         assert_eq!(pick_next_index(&candidates, u64::MAX, Some((7, 1300)), 0), 2);
     }
 
