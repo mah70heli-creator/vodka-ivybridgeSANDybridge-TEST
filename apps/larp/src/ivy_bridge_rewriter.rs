@@ -452,6 +452,16 @@ pub(crate) unsafe fn rewrite_sections(
                 continue;
             }
 
+            // F16C is never allowed to fall back to runtime #UD handling.
+            // Its conversions must be lowered into Sandy Bridge instructions
+            // before the image can start; fail the load if that was not possible.
+            if is_f16c(ins) {
+                bail!(
+                    "ivy_bridge: F16C at {:#x} could not be statically lowered; refusing a runtime trap",
+                    ins.ip()
+                );
+            }
+
             // Fallback: 2-byte `ud2` + `nop`s handled by VEH (`ud2_traps`).
             if !can_translate(ins) {
                 *unhandled_mnemonics
