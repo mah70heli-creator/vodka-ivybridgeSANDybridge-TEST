@@ -848,11 +848,9 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
-    if let Some(reason) = crate::cpu::incompatibility(exe) {
-        checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
-    } else {
-        checks.extend(check_nvprofile(&facts, exe, root));
-    }
+    // Sandy Bridge compatibility is handled by VODKA's static instruction
+    // lowering; do not reapply the launcher's removed x86-64-v3 CPU gate here.
+    checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
@@ -881,9 +879,6 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
-            if let Some(reason) = crate::cpu::incompatibility(exe) {
-                bail!(reason);
-            }
             if crate::process::run_nvprofile_elevated(exe, root) {
                 Ok("NVIDIA shader cache profile applied.".into())
             } else {
