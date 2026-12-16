@@ -866,6 +866,121 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
+/// Writes bytes into a DirectStorage list of physical 64-KiB pages.
+///
+/// The title may have mapped the pages at several virtual addresses. We map
+/// each consecutive section run temporarily, write the bytes once, then tell
+/// the GPU side about every title-visible alias so streamed textures refresh.
+pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    let Some(end) = offset.checked_add(data.len()) else {
+        return false;
+    };
+    let first = offset / PAGE;
+    let last = end.div_ceil(PAGE);
+    let Some(touched) = pages.get(first..last) else {
+        return false;
+    };
+
+    let mut physical = physical();
+    let mut slices = Vec::with_capacity(touched.len());
+    for &page in touched {
+        let Some(slice) = physical.slice(page, None) else {
+            return false;
+        };
+        if slice.section.4 {
+            return false;
+        }
+        slices.push(slice);
+    }
+
+    let mut notifications = Vec::new();
+    let mut consumed = 0usize;
+    for (i, slice) in slices.iter().enumerate() {
+        let within = if i == 0 { offset % PAGE } else { 0 };
+        let count = (PAGE - within).min(data.len() - consumed);
+        for (&base, &(view_len, ref shown)) in &physical.views {
+            if !std::sync::Arc::ptr_eq(&shown.section, &slice.section) {
+                continue;
+            }
+            let shown_pages = view_len / PAGE;
+            if slice.index >= shown.index && slice.index < shown.index + shown_pages {
+                let at = base + (slice.index - shown.index) * PAGE + within;
+                notifications.push((at, count));
+            }
+        }
+        consumed += count;
+    }
+    for &(at, len) in &notifications {
+        larp_gpu::kernel_write_begins(at, len);
+    }
+
+    let mut page_at = 0usize;
+    let mut data_at = 0usize;
+    let mut within = offset % PAGE;
+    let mut success = true;
+    while page_at < slices.len() && data_at < data.len() {
+        let first_slice = &slices[page_at];
+        let mut run = 1usize;
+        while page_at + run < slices.len() {
+            let next = &slices[page_at + run];
+            if !std::sync::Arc::ptr_eq(&first_slice.section, &next.section)
+                || next.index != first_slice.index + run
+            {
+                break;
+            }
+            run += 1;
+        }
+        let run_len = run * PAGE;
+        let count = (run_len - within).min(data.len() - data_at);
+        // SAFETY: section handle is retained by the Arc; offset and length
+        // are 64-KiB aligned and bounded by the allocated section.
+        let view = unsafe {
+            MapViewOfFile3(
+                first_slice.section.0,
+                GetCurrentProcess(),
+                std::ptr::null(),
+                (first_slice.index * PAGE) as u64,
+                run_len,
+                0,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if view.Value.is_null() {
+            success = false;
+            break;
+        }
+        if !commit(view.Value as usize, run_len, first_slice) {
+            // SAFETY: this is the view just created above.
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, 0) };
+            success = false;
+            break;
+        }
+        // SAFETY: the view spans this run and the copy is within its bounds.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data[data_at..].as_ptr(),
+                (view.Value as *mut u8).add(within),
+                count,
+            );
+            UnmapViewOfFile2(GetCurrentProcess(), view, 0);
+        }
+        data_at += count;
+        page_at += run;
+        within = 0;
+    }
+
+    drop(physical);
+    for &(at, len) in &notifications {
+        larp_gpu::kernel_wrote(at, len);
+    }
+    success && data_at == data.len()
+}
+
 #[cfg(feature = "diagnostics")]
 thread_local! {
     /// Whether the thread is in `XMemMapPhysicalPagesScatter`.
