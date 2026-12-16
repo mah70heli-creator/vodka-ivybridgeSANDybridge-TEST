@@ -50,8 +50,8 @@ pub struct CpuSupport {
     pub bmi1: bool,
     pub bmi2: bool,
     pub fma: bool,
-    pub f16c: bool,
     pub movbe: bool,
+    pub f16c: bool,
     pub clwb: bool,
     pub clzero: bool,
     pub monitorx: bool,
@@ -64,8 +64,8 @@ impl CpuSupport {
             && self.bmi1
             && self.bmi2
             && self.fma
-            && self.f16c
             && self.movbe
+            && self.f16c
             && self.clwb
             && self.clzero
             && self.monitorx
@@ -107,9 +107,9 @@ pub fn is_unsupported(ins: &Instruction, cpu: &CpuSupport) -> bool {
         CpuidFeature::BMI1 => !cpu.bmi1,
         CpuidFeature::BMI2 => !cpu.bmi2,
         CpuidFeature::FMA => !cpu.fma,
-        CpuidFeature::F16C => !cpu.f16c,
         CpuidFeature::LZCNT => !cpu.lzcnt,
         CpuidFeature::MOVBE => !cpu.movbe,
+        CpuidFeature::F16C => !cpu.f16c,
         _ => false,
     })
 }
@@ -3387,8 +3387,8 @@ mod tests {
         bmi1: false,
         bmi2: false,
         fma: false,
-        f16c: false,
         movbe: false,
+        f16c: false,
         clwb: false,
         clzero: false,
         monitorx: false,
