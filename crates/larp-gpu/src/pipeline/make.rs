@@ -769,7 +769,11 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// Fast startup/render mode: ordinary graphics draws never hold up the title
 /// while their host PSOs compile. Compute and culling pipelines still wait.
-static FAST_RENDER: AtomicBool = AtomicBool::new(true);
+// Do not skip ordinary graphics draws by default: on a cold cache that can
+// leave the title past its loading screen but with no world rendered. The
+// existing frame-wide wait budget keeps compilation stalls bounded. Fast
+// render remains available as an explicit runtime toggle.
+static FAST_RENDER: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn toggle_fast_render() -> bool {
     let enabled = !FAST_RENDER.fetch_xor(true, Ordering::AcqRel);
