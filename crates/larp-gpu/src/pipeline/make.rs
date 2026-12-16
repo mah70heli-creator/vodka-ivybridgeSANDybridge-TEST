@@ -1404,14 +1404,14 @@ fn prior_draws() -> &'static HashSet<String> {
     DRAWN.get_or_init(super::created::drawn)
 }
 
-fn preload_on_creation(lazy: bool, compute: bool, tier: u8, wait_all: bool) -> bool {
+fn preload_on_creation(lazy: bool, compute: bool, tier: u8, watchdog_available: bool) -> bool {
     // Compute pipelines are expensive and many are created speculatively while
-    // the title loads. On builds with a fed watchdog, ready() can make a
-    // compute PSO synchronously on its first dispatch and keep the title alive
-    // until it is ready. Defer those unused PSOs in lazy mode. Without that
-    // unbounded wait path, keep preloading compute: wait_lasting() is bounded
-    // and a late compute PSO could otherwise lose a one-shot dispatch.
-    !lazy || tier == TIER_DRAWN || (compute && !wait_all)
+    // the title loads. When its watchdog hook is already known, ready() can
+    // make a compute PSO on its first dispatch and feed the watchdog until it
+    // is ready. Defer unused PSOs in lazy mode. If the hook is not known yet,
+    // keep preloading compute: wait_lasting() is bounded and a late compute
+    // PSO could otherwise lose a one-shot dispatch.
+    !lazy || tier == TIER_DRAWN || (compute && !watchdog_available)
 }
 
 /// In lazy mode, prewarm only previously drawn graphics pipelines.
@@ -1436,7 +1436,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     }
-    if preload_on_creation(lazy, p.computes(), p.preload_tier(), waits_for_all()) {
+    if preload_on_creation(
+        lazy,
+        p.computes(),
+        p.preload_tier(),
+        HEARTBEAT.load(Ordering::Relaxed) != 0,
+    ) {
         queue(&p);
     }
     if lazy && !p.computes() {
