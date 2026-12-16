@@ -63,10 +63,15 @@ fn marked_v3(mut reader: impl Read) -> io::Result<bool> {
     }
 }
 
-fn check(missing: &[&str], inspect: impl FnOnce() -> io::Result<bool>) -> Option<String> {
-    // Skip disk access on supported CPUs. A missing or unreadable executable
-    // should surface the existing path error, never a speculated CPU failure.
-    if missing.is_empty() || !inspect().unwrap_or(false) {
+fn check(
+    missing: &[&str],
+    inspect: impl FnOnce() -> io::Result<bool>,
+    allow_unsupported: bool,
+) -> Option<String> {
+    // Explicit opt-in lets users of an instruction-translation build get past
+    // the launcher's conservative baseline guard. The runtime may still fail
+    // if the selected executable does not actually translate missing features.
+    if allow_unsupported || missing.is_empty() || !inspect().unwrap_or(false) {
         return None;
     }
     Some(format!(
@@ -76,7 +81,13 @@ fn check(missing: &[&str], inspect: impl FnOnce() -> io::Result<bool>) -> Option
 }
 
 pub fn incompatibility(exe: &Path) -> Option<String> {
-    check(&unavailable(), || marked_v3(std::fs::File::open(exe)?))
+    let allow_unsupported = std::env::var("VODKA_ALLOW_UNSUPPORTED_CPU")
+        .is_ok_and(|value| value == "1");
+    check(
+        &unavailable(),
+        || marked_v3(std::fs::File::open(exe)?),
+        allow_unsupported,
+    )
 }
 
 #[cfg(test)]
@@ -86,12 +97,17 @@ mod tests {
     #[test]
     fn unsupported_cpu_only_blocks_identified_v3_runners() {
         assert_eq!(
-            check(&["avx2", "bmi1"], || marked_v3(V3_MARKER)).as_deref(),
+            check(&["avx2", "bmi1"], || marked_v3(V3_MARKER), false).as_deref(),
             Some("This build needs an x86-64-v3 CPU. Unavailable features: AVX2, BMI1.")
         );
-        assert!(check(&["bmi2"], || marked_v3(&b"VODKA-CPU:x86-64-v2;"[..])).is_none());
-        assert!(check(&["avx2"], || Err(io::ErrorKind::PermissionDenied.into())).is_none());
-        assert!(check(&[], || panic!("checked a supported CPU")).is_none());
+        assert!(check(&["bmi2"], || marked_v3(&b"VODKA-CPU:x86-64-v2;"[..]), false).is_none());
+        assert!(check(&["avx2"], || Err(io::ErrorKind::PermissionDenied.into()), false).is_none());
+        assert!(check(&[], || panic!("checked a supported CPU"), false).is_none());
+    }
+
+    #[test]
+    fn explicit_override_bypasses_only_the_launcher_preflight() {
+        assert!(check(&["avx2", "f16c"], || marked_v3(V3_MARKER), true).is_none());
     }
 
     #[test]
