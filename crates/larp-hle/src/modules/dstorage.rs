@@ -933,7 +933,7 @@ impl Lane {
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
+    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
     if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
@@ -1003,7 +1003,7 @@ struct Request {
     destination: *mut c_void,
     /// With `PAGE_DESTINATION`, the low 16 bits are where in the first page
     /// the destination starts.
-    _page_offset: u64,
+    page_offset: u64,
     destination_size: u32,
     /// Our file object, or with `MEMORY_SOURCE` an address.
     source: *const c_void,
@@ -1291,20 +1291,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
-    if options & PAGE_DESTINATION != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                options = format_args!("{options:#x}"),
-                destination_size = request.destination_size,
-                name = basename(&text(request.name)),
-                "dstorage: requests that name their destination by physical pages are not supported: they fail \
-                 with their destinations unwritten"
-            );
-        });
-        return Err(E_NOTIMPL);
-    }
-    if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
+    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
     if request.source.is_null() || request.destination.is_null() {
@@ -1667,6 +1654,54 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: into the destination");
+    if request.options & PAGE_DESTINATION != 0 {
+        let offset = (request.page_offset & 0xffff) as usize;
+        let Some(end) = offset.checked_add(len) else { return Err(E_INVALIDARG) };
+        let count = end.div_ceil(64 << 10);
+        let list = request.destination.cast::<usize>();
+        let read_pages = || {
+            (0..count)
+                .map(|i| {
+                    // SAFETY: DirectStorage supplies one page number for each
+                    // 64-KiB page covered by this destination.
+                    unsafe { list.add(i).read_volatile() }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut pages = read_pages();
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|_| E_OUTOFMEMORY)?;
+        data.resize(len, 0);
+        let written = fill(&mut data)?;
+        for pass in 0..3 {
+            let mut done = false;
+            for retry in 0..12 {
+                if super::xmem::write_physical(&pages, offset, &data[..written]) {
+                    done = true;
+                    if retry > 0 {
+                        tracing::debug!(retry, "dstorage: physical page write succeeded after retry");
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis((2u64 << retry.min(6)).min(128)));
+            }
+            if !done {
+                return Err(E_INVALIDARG);
+            }
+            let now = read_pages();
+            if now == pages {
+                return Ok(());
+            }
+            tracing::warn!(
+                pass,
+                first_page = pages.first().copied(),
+                first_page_now = now.first().copied(),
+                "dstorage: physical page list changed during write; copying to its new pages"
+            );
+            pages = now;
+        }
+        return Ok(());
+    }
     match into {
         Some(Destination::Title) => {}
         Some(Destination::Buffer(_)) => {
@@ -1800,7 +1835,7 @@ mod queue_tests {
         Request {
             options,
             destination: std::ptr::null_mut(),
-            _page_offset: 0,
+            page_offset: 0,
             destination_size: source_size,
             source: std::ptr::null(),
             offset: 0,
