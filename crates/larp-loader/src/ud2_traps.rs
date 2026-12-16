@@ -2,8 +2,6 @@
 //! instructions replaced with `ud2` (`0F 0B`) when neither forward nor backward
 //! fusion into a 5-byte `jmp rel32` slot is possible.
 
-#[cfg(windows)]
-use crate::f16_soft::{f16_to_f32_bits, f32_to_f16_bits};
 use iced_x86::{CpuidFeature, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -41,8 +39,8 @@ pub fn register_ud2_traps(entries: impl IntoIterator<Item = Instruction>) {
 
 /// Last-resort #UD fallback for an unsupported instruction that escaped
 /// the image rewriter (for example, code in a late-generated executable page).
-/// Only F16C and AVX2 instructions are attempted here; every other illegal
-/// instruction is left to the normal exception path.
+/// Only AVX2 instructions are attempted here; F16C must have been statically
+/// lowered by the image rewriter before the title reaches this code.
 ///
 /// # Safety
 /// `ctx` must be the faulting thread's valid exception context.
@@ -59,7 +57,7 @@ pub(crate) unsafe fn emulate_faulting(ctx: &mut CONTEXT) -> bool {
     let ins = decoder.decode();
     if ins.is_invalid() || ins.len() == 0 || ins.ip() != rip { return false; }
     let unsupported_vector = ins.cpuid_features().iter().any(|&feature| {
-        matches!(feature, CpuidFeature::F16C | CpuidFeature::AVX2)
+        matches!(feature, CpuidFeature::AVX2)
     });
     let known_scalar = matches!(ins.mnemonic(), Mnemonic::Lzcnt | Mnemonic::Tzcnt | Mnemonic::Movbe);
     if !unsupported_vector && !known_scalar { return false; }
@@ -114,16 +112,6 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> bool {
 
 #[cfg(windows)]
 unsafe fn apply(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
-    // Keep the Sandy Bridge-specific F16C fallback outside the main match.
-    // The upstream base already has a generic F16C match arm; placing this
-    // first avoids duplicate match arms when this branch is merged.
-    if matches!(ins.mnemonic(), Mnemonic::Vcvtph2ps | Mnemonic::Vcvtps2ph) {
-        return match ins.mnemonic() {
-            Mnemonic::Vcvtph2ps => unsafe { emulate_vcvtph2ps(ctx, ins) },
-            Mnemonic::Vcvtps2ph => unsafe { emulate_vcvtps2ph(ctx, ins) },
-            _ => false,
-        };
-    }
     match ins.mnemonic() {
         Mnemonic::Lzcnt => emulate_zcnt(ctx, ins, true),
         Mnemonic::Tzcnt => emulate_zcnt(ctx, ins, false),
@@ -213,76 +201,6 @@ unsafe fn apply(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
             );
             false
         }
-    }
-}
-
-#[cfg(windows)]
-unsafe fn emulate_vcvtph2ps(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
-    if ins.op0_kind() != OpKind::Register {
-        return false;
-    }
-    let dst = ins.op0_register();
-    if !dst.is_xmm() && !dst.is_ymm() {
-        return false;
-    }
-    let lanes = if dst.is_ymm() { 8 } else { 4 };
-    let source_len = lanes * 2;
-    let source = match ins.op1_kind() {
-        OpKind::Register => unsafe { read_ymm_bytes(ctx, ins.op1_register()) },
-        OpKind::Memory => {
-            let Some(ea) = effective_address(ctx, ins) else { return false };
-            if !crate::console_insn::readable_range(ea, source_len) {
-                return false;
-            }
-            let mut bytes = [0u8; 32];
-            unsafe { std::ptr::copy_nonoverlapping(ea as *const u8, bytes.as_mut_ptr(), source_len) };
-            bytes
-        }
-        _ => return false,
-    };
-    let mut out = [0u8; 32];
-    for i in 0..lanes {
-        let off = i * 2;
-        let half = u16::from_le_bytes([source[off], source[off + 1]]);
-        let bits = f16_to_f32_bits(half);
-        out[i * 4..i * 4 + 4].copy_from_slice(&bits.to_le_bytes());
-    }
-    unsafe { write_ymm_bytes(ctx, dst, &out) }
-}
-
-#[cfg(windows)]
-unsafe fn emulate_vcvtps2ph(ctx: &mut CONTEXT, ins: &Instruction) -> bool {
-    if ins.op1_kind() != OpKind::Register {
-        return false;
-    }
-    let src = ins.op1_register();
-    if !src.is_xmm() && !src.is_ymm() {
-        return false;
-    }
-    let lanes = if src.is_ymm() { 8 } else { 4 };
-    let source = unsafe { read_ymm_bytes(ctx, src) };
-    let mxcsr = unsafe { ctx.Anonymous.FltSave.MxCsr };
-    let imm8 = ins.immediate8();
-    let rounding = if imm8 & 4 != 0 { ((mxcsr >> 13) & 3) as u8 } else { imm8 & 3 };
-    let mut out = [0u8; 32];
-    for i in 0..lanes {
-        let off = i * 4;
-        let bits = u32::from_le_bytes(source[off..off + 4].try_into().unwrap());
-        let half = f32_to_f16_bits(bits, rounding);
-        out[i * 2..i * 2 + 2].copy_from_slice(&half.to_le_bytes());
-    }
-    match ins.op0_kind() {
-        OpKind::Register => unsafe { write_ymm_bytes(ctx, ins.op0_register(), &out) },
-        OpKind::Memory => {
-            let Some(ea) = effective_address(ctx, ins) else { return false };
-            let len = lanes * 2;
-            if !crate::console_insn::writable_range(ea, len) {
-                return false;
-            }
-            unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), ea as *mut u8, len) };
-            true
-        }
-        _ => false,
     }
 }
 
