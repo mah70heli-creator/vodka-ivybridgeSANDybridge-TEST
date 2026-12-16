@@ -1404,14 +1404,20 @@ fn prior_draws() -> &'static HashSet<String> {
     DRAWN.get_or_init(super::created::drawn)
 }
 
-fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
-    !lazy || compute || tier == TIER_DRAWN
+fn preload_on_creation(lazy: bool, compute: bool, tier: u8, wait_all: bool) -> bool {
+    // Compute pipelines are expensive and many are created speculatively while
+    // the title loads. On builds with a fed watchdog, ready() can make a
+    // compute PSO synchronously on its first dispatch and keep the title alive
+    // until it is ready. Defer those unused PSOs in lazy mode. Without that
+    // unbounded wait path, keep preloading compute: wait_lasting() is bounded
+    // and a late compute PSO could otherwise lose a one-shot dispatch.
+    !lazy || tier == TIER_DRAWN || (compute && !wait_all)
 }
 
-/// Compute dispatches are synchronous. Deferring them to their first
-/// dispatch can cost seconds of the opening sequence while its clock runs.
-/// In lazy mode use the title's own two creation batches, with the usual
-/// startup workers and render-phase fence, without replaying every permutation.
+/// In lazy mode, prewarm only previously drawn graphics pipelines.
+/// When the title watchdog is available, compute PSOs are instead made on
+/// their first dispatch; ready() waits for them without allowing a one-shot
+/// dispatch to be dropped. Without a fed watchdog, compute remains eager.
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static START: std::sync::Once = std::sync::Once::new();
     let lazy = lazy_pipelines();
@@ -1430,7 +1436,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     }
-    if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+    if preload_on_creation(lazy, p.computes(), p.preload_tier(), waits_for_all()) {
         queue(&p);
     }
     if lazy && !p.computes() {
@@ -2647,6 +2653,22 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lazy_startup_defers_compute_only_when_dispatch_waits_are_unbounded() {
+        // With a fed watchdog, unused compute PSOs do not hold the loading
+        // barrier; their first dispatch waits for a complete pipeline.
+        assert!(!super::preload_on_creation(true, true, super::TIER_NONE, true));
+        assert!(!super::preload_on_creation(true, false, super::TIER_NONE, true));
+        assert!(super::preload_on_creation(true, false, super::TIER_DRAWN, true));
+
+        // Without an unbounded dispatch wait, keep eager compute preloading:
+        // wait_lasting() is budgeted and may not keep a one-shot dispatch.
+        assert!(super::preload_on_creation(true, true, super::TIER_NONE, false));
+
+        // Explicit non-lazy mode retains the old eager behavior.
+        assert!(super::preload_on_creation(false, true, super::TIER_NONE, false));
+    }
+
     use super::*;
 
     #[test]
