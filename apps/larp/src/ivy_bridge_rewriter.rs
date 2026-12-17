@@ -1,8 +1,6 @@
-//! Static binary translator for pre-Haswell Intel CPUs (such as Ivy Bridge
-//! Core i5-3570K) and Sandy Bridge (Core i7-2700K) that support AVX1 / SSE4.2 /
-//! POPCNT / AES / PCLMULQDQ but lack AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT.
-//! F16C (Ivy Bridge and newer only) is software-emulated through `ud2` traps
-//! (`larp-loader/src/ud2_traps.rs`) when the host lacks it.
+//! Static binary translator for Ivy Bridge and Sandy Bridge Intel CPUs.
+//! AVX2, FMA3, BMI1, BMI2, LZCNT, and TZCNT are lowered to older instructions;
+//! F16C conversions are statically lowered to ordinary integer/SSE/AVX1 code.
 
 use anyhow::{Context, Result, bail};
 use iced_x86::{
@@ -12,6 +10,34 @@ use iced_x86::{
 use larp_loader::{CodeSlab, LoadedImage, patch_code, register_ud2_traps};
 use larp_pe::ImageInfo;
 use std::collections::{BTreeMap, HashSet};
+
+// Declare before every helper that emits translated instructions.
+macro_rules! emit {
+    ($buf:expr, $rip:expr, $code:expr) => {
+        encode_into($buf, $rip, &Instruction::with($code))?
+    };
+    ($buf:expr, $rip:expr, $code:expr, $a:expr) => {{
+        let ins = Instruction::with1($code, $a)
+            .map_err(|e| anyhow::anyhow!("with1 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr) => {{
+        let ins = Instruction::with2($code, $a, $b)
+            .map_err(|e| anyhow::anyhow!("with2 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr) => {{
+        let ins = Instruction::with3($code, $a, $b, $c)
+            .map_err(|e| anyhow::anyhow!("with3 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
+        let ins = Instruction::with4($code, $a, $b, $c, $d)
+            .map_err(|e| anyhow::anyhow!("with4 {:?}: {e:?}", $code))?;
+        encode_into($buf, $rip, &ins)?
+    }};
+}
+
 
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const SLAB_CAP: usize = 16 * 1024 * 1024;
@@ -424,6 +450,16 @@ pub(crate) unsafe fn rewrite_sections(
                 });
                 i += 1;
                 continue;
+            }
+
+            // F16C is never allowed to fall back to runtime #UD handling.
+            // Its conversions must be lowered into Sandy Bridge instructions
+            // before the image can start; fail the load if that was not possible.
+            if is_f16c(ins) {
+                bail!(
+                    "ivy_bridge: F16C at {:#x} could not be statically lowered; refusing a runtime trap",
+                    ins.ip()
+                );
             }
 
             // Fallback: 2-byte `ud2` + `nop`s handled by VEH (`ud2_traps`).
@@ -939,7 +975,31 @@ fn encode_fits(ins: &Instruction, ip: u64, max_len: usize) -> Option<Vec<u8>> {
 /// behavior and width) so they patch completely in-place with zero overhead.
 fn try_in_place_avx1(ins: &Instruction) -> Option<Instruction> {
     let m = ins.mnemonic();
+
+    // Kapemero's Sandy Bridge patch identifies two 128-bit broadcasts that
+    // have exact AVX1 equivalents. Lower them before the general trampoline
+    // planner so these hot instructions need neither a code cave nor a VEH
+    // round-trip. The 32-bit broadcast is a zero-control VPSHUFD; the 64-bit
+    // broadcast is VMOVDDUP. Both preserve the complete XMM result.
+    if matches!(m, Mnemonic::Vbroadcastss | Mnemonic::Vpbroadcastd)
+        && ins.op0_register().is_xmm()
+        && ins.op1_kind() == OpKind::Register
+    {
+        return Instruction::with3(
+            Code::VEX_Vpshufd_xmm_xmmm128_imm8,
+            ins.op0_register(),
+            ins.op1_register(),
+            0u32,
+        )
+        .ok();
+    }
+
     let code = match m {
+        Mnemonic::Vpbroadcastq
+            if ins.op0_register().is_xmm() && ins.op1_kind() == OpKind::Register =>
+        {
+            Code::VEX_Vmovddup_xmm_xmmm64
+        }
         Mnemonic::Vextracti128 => Code::VEX_Vextractf128_xmmm128_ymm_imm8,
         Mnemonic::Vinserti128 => Code::VEX_Vinsertf128_ymm_ymm_xmmm128_imm8,
         Mnemonic::Vperm2i128 => Code::VEX_Vperm2f128_ymm_ymm_ymmm256_imm8,
@@ -987,6 +1047,501 @@ fn try_in_place_avx1(ins: &Instruction) -> Option<Instruction> {
     Some(out)
 }
 
+
+/// F16C has no AVX1 opcode equivalent. Replace the conversions before the
+/// title executes them, using ordinary integer instructions and AVX1 moves.
+fn is_f16c(ins: &Instruction) -> bool {
+    matches!(ins.mnemonic(), Mnemonic::Vcvtph2ps | Mnemonic::Vcvtps2ph)
+}
+
+const F16C_SAVED_GPRS: [Register; 7] = [
+    Register::RAX, Register::RCX, Register::RDX, Register::R8,
+    Register::R9, Register::R10, Register::R11,
+];
+const F16C_FRAME: i64 = 96;
+const F16C_STACK_DISPLACEMENT: i64 = 160;
+const F16C_SOURCE: i64 = 0;
+const F16C_OUTPUT: i64 = 32;
+const F16C_MXCSR: i64 = 64;
+const F16C_ROUNDING: i64 = 68;
+
+fn emit_f16c_prologue(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
+    emit0(buf, cur_rip, Code::Pushfq)?;
+    for reg in F16C_SAVED_GPRS {
+        emit!(buf, cur_rip, Code::Push_r64, reg);
+    }
+    emit_lea_rsp(buf, cur_rip, -F16C_FRAME)?;
+
+    let has_memory = (ins.mnemonic() == Mnemonic::Vcvtph2ps && ins.op1_kind() == OpKind::Memory)
+        || (ins.mnemonic() == Mnemonic::Vcvtps2ph && ins.op0_kind() == OpKind::Memory);
+    if has_memory {
+        let address = mem_from_ins(ins, 0, F16C_STACK_DISPLACEMENT)?;
+        emit!(buf, cur_rip, Code::Lea_r64_m, Register::R11, address);
+    }
+    Ok(())
+}
+
+fn emit_f16c_epilogue(buf: &mut Vec<u8>, cur_rip: &mut u64) -> Result<()> {
+    emit_lea_rsp(buf, cur_rip, F16C_FRAME)?;
+    for reg in F16C_SAVED_GPRS.iter().rev() {
+        emit!(buf, cur_rip, Code::Pop_r64, *reg);
+    }
+    emit0(buf, cur_rip, Code::Popfq)?;
+    Ok(())
+}
+
+fn emit_f16_to_f32_lane(
+    buf: &mut Vec<u8>,
+    cur_rip: &mut u64,
+    source_offset: i64,
+    output_offset: i64,
+) -> Result<()> {
+    let src = mem_base_disp(Register::RSP, source_offset);
+    let out = mem_base_disp(Register::RSP, output_offset);
+    emit!(buf, cur_rip, Code::Movzx_r32_rm16, Register::EAX, src);
+
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EDX, Register::EAX);
+    emit!(buf, cur_rip, Code::And_rm32_imm32, Register::EDX, 0x8000i32);
+    emit!(buf, cur_rip, Code::Shl_rm32_imm8, Register::EDX, 16u32);
+
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::ECX, Register::EAX);
+    emit!(buf, cur_rip, Code::Shr_rm32_imm8, Register::ECX, 10u32);
+    emit!(buf, cur_rip, Code::And_rm32_imm8, Register::ECX, 31u32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R8D, Register::EAX);
+    emit!(buf, cur_rip, Code::And_rm32_imm32, Register::R8D, 0x3ffi32);
+
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::ECX, 31u32);
+    let j_special = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::ECX, Register::ECX);
+    let j_subnormal = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+
+    emit!(buf, cur_rip, Code::Add_rm32_imm8, Register::ECX, 112i32);
+    emit!(buf, cur_rip, Code::Shl_rm32_imm8, Register::ECX, 23u32);
+    emit!(buf, cur_rip, Code::Shl_rm32_imm8, Register::R8D, 13u32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::EDX);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::ECX);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::R8D);
+    let j_normal_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_special)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::R8D, Register::R8D);
+    let j_infinity = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Shl_rm32_imm8, Register::R8D, 13u32);
+    emit!(buf, cur_rip, Code::Or_rm32_imm32, Register::R8D, 0x7fc0_0000i32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::R8D);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::EDX);
+    let j_nan_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_infinity)?;
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::EAX, 0x7f80_0000u32);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::EDX);
+    let j_infinity_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_subnormal)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::R8D, Register::R8D);
+    let j_zero = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Bsr_r32_rm32, Register::R9D, Register::R8D);
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::ECX, 23u32);
+    emit!(buf, cur_rip, Code::Sub_rm32_r32, Register::ECX, Register::R9D);
+    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R8D, Register::CL);
+    emit!(buf, cur_rip, Code::And_rm32_imm32, Register::R8D, 0x007f_ffffi32);
+    emit!(buf, cur_rip, Code::Add_rm32_imm8, Register::R9D, 103i32);
+    emit!(buf, cur_rip, Code::Shl_rm32_imm8, Register::R9D, 23u32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::EDX);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::R9D);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::R8D);
+    let j_subnormal_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_zero)?;
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::EDX);
+    let zero_store = *cur_rip;
+    patch_rel32_here(buf, zero_store, j_normal_done)?;
+    patch_rel32_here(buf, zero_store, j_nan_done)?;
+    patch_rel32_here(buf, zero_store, j_infinity_done)?;
+    patch_rel32_here(buf, zero_store, j_subnormal_done)?;
+    emit!(buf, cur_rip, Code::Mov_rm32_r32, out, Register::EAX);
+    Ok(())
+}
+
+fn emit_f16c_rounding_mode(
+    buf: &mut Vec<u8>,
+    cur_rip: &mut u64,
+    imm8: u8,
+) -> Result<()> {
+    let mxcsr = mem_base_disp(Register::RSP, F16C_MXCSR);
+    let mode = mem_base_disp(Register::RSP, F16C_ROUNDING);
+    if imm8 & 4 != 0 {
+        emit!(buf, cur_rip, Code::Stmxcsr_m32, mxcsr);
+        emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R10D, mxcsr);
+        emit!(buf, cur_rip, Code::Shr_rm32_imm8, Register::R10D, 13u32);
+        emit!(buf, cur_rip, Code::And_rm32_imm8, Register::R10D, 3u32);
+    } else {
+        emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::R10D, (imm8 & 3) as u32);
+    }
+    emit!(buf, cur_rip, Code::Mov_rm32_r32, mode, Register::R10D);
+    Ok(())
+}
+
+fn emit_f32_to_f16_lane(
+    buf: &mut Vec<u8>,
+    cur_rip: &mut u64,
+    source_offset: i64,
+    output_offset: i64,
+) -> Result<()> {
+    let src = mem_base_disp(Register::RSP, source_offset);
+    let out = mem_base_disp(Register::RSP, output_offset);
+    let mode_mem = mem_base_disp(Register::RSP, F16C_ROUNDING);
+
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, src);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EDX, Register::EAX);
+    emit!(buf, cur_rip, Code::Shr_rm32_imm8, Register::EDX, 16u32);
+    emit!(buf, cur_rip, Code::And_rm32_imm32, Register::EDX, 0x8000i32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::ECX, Register::EAX);
+    emit!(buf, cur_rip, Code::Shr_rm32_imm8, Register::ECX, 23u32);
+    emit!(buf, cur_rip, Code::And_rm32_imm32, Register::ECX, 0xffi32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R8D, Register::EAX);
+    emit!(buf, cur_rip, Code::And_rm32_imm32, Register::R8D, 0x007f_ffffi32);
+
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm32, Register::ECX, 255i32);
+    let j_special = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::ECX, Register::ECX);
+    let j_exp_zero = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+
+    emit!(buf, cur_rip, Code::Sub_rm32_imm8, Register::ECX, 112i32);
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::ECX, 31i32);
+    let j_overflow = emit_jcc_placeholder(buf, cur_rip, Code::Jge_rel32_64)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::ECX, Register::ECX);
+    let j_subnormal = emit_jcc_placeholder(buf, cur_rip, Code::Jle_rel32_64)?;
+
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::ECX);
+    emit!(buf, cur_rip, Code::Shl_rm32_imm8, Register::EAX, 10u32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R9D, Register::R8D);
+    emit!(buf, cur_rip, Code::Shr_rm32_imm8, Register::R9D, 13u32);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::R9D);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R9D, Register::R8D);
+    emit!(buf, cur_rip, Code::And_rm32_imm32, Register::R9D, 0x1fffi32);
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::R9D, Register::R9D);
+    let j_normal_finish = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R10D, mode_mem);
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::R10D, 0i32);
+    let j_normal_nearest = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::R10D, 1i32);
+    let j_normal_down = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::R10D, 2i32);
+    let j_normal_up = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    let j_normal_finish_2 = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_normal_nearest)?;
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm32, Register::R9D, 0x1000i32);
+    let j_normal_bump_a = emit_jcc_placeholder(buf, cur_rip, Code::Ja_rel32_64)?;
+    let j_normal_no_bump_a = emit_jcc_placeholder(buf, cur_rip, Code::Jb_rel32_64)?;
+    emit!(buf, cur_rip, Code::Test_rm32_imm32, Register::EAX, 1i32);
+    let j_normal_bump_b = emit_jcc_placeholder(buf, cur_rip, Code::Jne_rel32_64)?;
+    let j_normal_no_bump_b = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_normal_down)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::EDX, Register::EDX);
+    let j_normal_down_no = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    let j_normal_down_bump = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_normal_up)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::EDX, Register::EDX);
+    let j_normal_up_no = emit_jcc_placeholder(buf, cur_rip, Code::Jne_rel32_64)?;
+    let j_normal_up_bump = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    let normal_bump_target = *cur_rip;
+    for patch in [j_normal_bump_a, j_normal_bump_b, j_normal_down_bump, j_normal_up_bump] {
+        patch_rel32_here(buf, normal_bump_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Inc_rm32, Register::EAX);
+    let normal_finish_target = *cur_rip;
+    for patch in [
+        j_normal_finish, j_normal_finish_2, j_normal_no_bump_a, j_normal_no_bump_b,
+        j_normal_down_no, j_normal_up_no,
+    ] {
+        patch_rel32_here(buf, normal_finish_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::EDX);
+    let j_normal_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_special)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::R8D, Register::R8D);
+    let j_special_inf = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Shr_rm32_imm8, Register::R8D, 13u32);
+    emit!(buf, cur_rip, Code::Or_rm32_imm32, Register::R8D, 0x7e00i32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::R8D);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::EDX);
+    let j_nan_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+    patch_rel32_here(buf, *cur_rip, j_special_inf)?;
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::EAX, 0x7c00u32);
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::EDX);
+    let j_inf_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_exp_zero)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::R8D, Register::R8D);
+    let j_float_zero = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    let j_float_tiny = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+    patch_rel32_here(buf, *cur_rip, j_float_zero)?;
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::EDX);
+    let j_zero_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_overflow)?;
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R10D, mode_mem);
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::R10D, 0i32);
+    let j_ov_nearest = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::R10D, 1i32);
+    let j_ov_down = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::R10D, 2i32);
+    let j_ov_up = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::EAX, 0x7bffu32);
+    let j_ov_max_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_ov_down)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::EDX, Register::EDX);
+    let j_ov_down_inf = emit_jcc_placeholder(buf, cur_rip, Code::Jne_rel32_64)?;
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::EAX, 0x7bffu32);
+    let j_ov_down_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_ov_up)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::EDX, Register::EDX);
+    let j_ov_up_max = emit_jcc_placeholder(buf, cur_rip, Code::Jne_rel32_64)?;
+    let j_ov_up_inf = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_ov_nearest)?;
+    let j_ov_nearest_inf = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    let ov_inf_target = *cur_rip;
+    for patch in [j_ov_down_inf, j_ov_up_inf, j_ov_nearest_inf] {
+        patch_rel32_here(buf, ov_inf_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::EAX, 0x7c00u32);
+    let j_ov_inf_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    let ov_max_target = *cur_rip;
+    for patch in [j_ov_max_done, j_ov_down_done, j_ov_up_max] {
+        patch_rel32_here(buf, ov_max_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::EAX, 0x7bffu32);
+    let j_ov_max_finish = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    let ov_finish_target = *cur_rip;
+    for patch in [j_ov_inf_done, j_ov_max_finish] {
+        patch_rel32_here(buf, ov_finish_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::EDX);
+    let j_overflow_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_subnormal)?;
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::R9D, 14u32);
+    emit!(buf, cur_rip, Code::Sub_rm32_r32, Register::R9D, Register::ECX);
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::R9D, 25i32);
+    let j_sub_tiny = emit_jcc_placeholder(buf, cur_rip, Code::Jae_rel32_64)?;
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::R8D);
+    emit!(buf, cur_rip, Code::Or_rm32_imm32, Register::EAX, 0x0080_0000i32);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::R8D, Register::EAX);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::ECX, Register::R9D);
+    emit!(buf, cur_rip, Code::Shr_rm32_CL, Register::EAX, Register::CL);
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::R9D, 1u32);
+    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R9D, Register::CL);
+    emit!(buf, cur_rip, Code::Dec_rm32, Register::R9D);
+    emit!(buf, cur_rip, Code::And_rm32_r32, Register::R9D, Register::R8D);
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::R9D, Register::R9D);
+    let j_sub_no_round = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Dec_rm32, Register::ECX);
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::R10D, 1u32);
+    emit!(buf, cur_rip, Code::Shl_rm32_CL, Register::R10D, Register::CL);
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::ECX, mode_mem);
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::ECX, 0i32);
+    let j_sub_nearest = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::ECX, 1i32);
+    let j_sub_down = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::ECX, 2i32);
+    let j_sub_up = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    let j_sub_finish_no = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_sub_nearest)?;
+    emit!(buf, cur_rip, Code::Cmp_r32_rm32, Register::R9D, Register::R10D);
+    let j_sub_bump_a = emit_jcc_placeholder(buf, cur_rip, Code::Ja_rel32_64)?;
+    let j_sub_no_a = emit_jcc_placeholder(buf, cur_rip, Code::Jb_rel32_64)?;
+    emit!(buf, cur_rip, Code::Test_rm32_imm32, Register::EAX, 1i32);
+    let j_sub_bump_b = emit_jcc_placeholder(buf, cur_rip, Code::Jne_rel32_64)?;
+    let j_sub_no_b = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_sub_down)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::EDX, Register::EDX);
+    let j_sub_down_no = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    let j_sub_down_bump = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_sub_up)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::EDX, Register::EDX);
+    let j_sub_up_no = emit_jcc_placeholder(buf, cur_rip, Code::Jne_rel32_64)?;
+    let j_sub_up_bump = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    let sub_bump_target = *cur_rip;
+    for patch in [j_sub_bump_a, j_sub_bump_b, j_sub_down_bump, j_sub_up_bump] {
+        patch_rel32_here(buf, sub_bump_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Inc_rm32, Register::EAX);
+    let sub_finish_target = *cur_rip;
+    for patch in [
+        j_sub_no_round, j_sub_finish_no, j_sub_no_a, j_sub_no_b,
+        j_sub_down_no, j_sub_up_no,
+    ] {
+        patch_rel32_here(buf, sub_finish_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Or_rm32_r32, Register::EAX, Register::EDX);
+    let j_sub_done = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    let tiny_target = *cur_rip;
+    for patch in [j_float_tiny, j_sub_tiny] {
+        patch_rel32_here(buf, tiny_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::ECX, mode_mem);
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::ECX, 1i32);
+    let j_tiny_down = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Cmp_rm32_imm8, Register::ECX, 2i32);
+    let j_tiny_up = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::EDX);
+    let j_tiny_done_a = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_tiny_down)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::EDX, Register::EDX);
+    let j_tiny_down_zero = emit_jcc_placeholder(buf, cur_rip, Code::Je_rel32_64)?;
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::EDX);
+    emit!(buf, cur_rip, Code::Or_rm32_imm8, Register::EAX, 1i32);
+    let j_tiny_done_b = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    patch_rel32_here(buf, *cur_rip, j_tiny_up)?;
+    emit!(buf, cur_rip, Code::Test_rm32_r32, Register::EDX, Register::EDX);
+    let j_tiny_up_zero = emit_jcc_placeholder(buf, cur_rip, Code::Jne_rel32_64)?;
+    emit!(buf, cur_rip, Code::Mov_r32_imm32, Register::EAX, 1u32);
+    let j_tiny_done_c = emit_jcc_placeholder(buf, cur_rip, Code::Jmp_rel32_64)?;
+
+    let tiny_zero_target = *cur_rip;
+    for patch in [j_tiny_down_zero, j_tiny_up_zero] {
+        patch_rel32_here(buf, tiny_zero_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::EDX);
+
+    let done_target = *cur_rip;
+    for patch in [
+        j_normal_done, j_nan_done, j_inf_done, j_zero_done, j_overflow_done,
+        j_sub_done, j_tiny_done_a, j_tiny_done_b, j_tiny_done_c,
+    ] {
+        patch_rel32_here(buf, done_target, patch)?;
+    }
+    emit!(buf, cur_rip, Code::Mov_rm16_r16, out, Register::AX);
+    Ok(())
+}
+
+fn emit_f16c(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
+    emit_f16c_prologue(buf, cur_rip, ins)?;
+
+    match ins.mnemonic() {
+        Mnemonic::Vcvtph2ps => {
+            let dst = ins.op0_register();
+            let lanes = if dst.is_ymm() { 8usize } else { 4usize };
+            if ins.op1_kind() == OpKind::Register {
+                emit!(
+                    buf, cur_rip, Code::VEX_Vmovups_xmmm128_xmm,
+                    mem_base_disp(Register::RSP, F16C_SOURCE), ins.op1_register()
+                );
+            } else {
+                let len = lanes * 2;
+                emit!(
+                    buf, cur_rip, Code::Mov_r64_rm64,
+                    Register::RAX, mem_base_disp(Register::R11, 0)
+                );
+                emit!(
+                    buf, cur_rip, Code::Mov_rm64_r64,
+                    mem_base_disp(Register::RSP, F16C_SOURCE), Register::RAX
+                );
+                if len == 16 {
+                    emit!(
+                        buf, cur_rip, Code::Mov_r64_rm64,
+                        Register::RCX, mem_base_disp(Register::R11, 8)
+                    );
+                    emit!(
+                        buf, cur_rip, Code::Mov_rm64_r64,
+                        mem_base_disp(Register::RSP, F16C_SOURCE + 8), Register::RCX
+                    );
+                }
+            }
+            for lane in 0..lanes {
+                emit_f16_to_f32_lane(
+                    buf, cur_rip, F16C_SOURCE + (lane as i64 * 2),
+                    F16C_OUTPUT + (lane as i64 * 4),
+                )?;
+            }
+            let output = mem_base_disp(Register::RSP, F16C_OUTPUT);
+            if dst.is_ymm() {
+                emit!(buf, cur_rip, Code::VEX_Vmovups_ymm_ymmm256, dst, output);
+            } else {
+                emit!(buf, cur_rip, Code::VEX_Vmovups_xmm_xmmm128, dst, output);
+            }
+        }
+        Mnemonic::Vcvtps2ph => {
+            let src = ins.op1_register();
+            let lanes = if src.is_ymm() { 8usize } else { 4usize };
+            if src.is_ymm() {
+                emit!(
+                    buf, cur_rip, Code::VEX_Vmovups_ymmm256_ymm,
+                    mem_base_disp(Register::RSP, F16C_SOURCE), src
+                );
+            } else {
+                emit!(
+                    buf, cur_rip, Code::VEX_Vmovups_xmmm128_xmm,
+                    mem_base_disp(Register::RSP, F16C_SOURCE), src
+                );
+            }
+            emit_f16c_rounding_mode(buf, cur_rip, ins.immediate8())?;
+            emit!(
+                buf, cur_rip, Code::Mov_rm64_imm32,
+                mem_base_disp(Register::RSP, F16C_OUTPUT), 0i32
+            );
+            emit!(
+                buf, cur_rip, Code::Mov_rm64_imm32,
+                mem_base_disp(Register::RSP, F16C_OUTPUT + 8), 0i32
+            );
+            for lane in 0..lanes {
+                emit_f32_to_f16_lane(
+                    buf, cur_rip, F16C_SOURCE + (lane as i64 * 4),
+                    F16C_OUTPUT + (lane as i64 * 2),
+                )?;
+            }
+            if ins.op0_kind() == OpKind::Register {
+                emit!(
+                    buf, cur_rip, Code::VEX_Vmovups_xmm_xmmm128,
+                    ins.op0_register(), mem_base_disp(Register::RSP, F16C_OUTPUT)
+                );
+            } else {
+                let len = lanes * 2;
+                emit!(
+                    buf, cur_rip, Code::Mov_r64_rm64,
+                    Register::RAX, mem_base_disp(Register::RSP, F16C_OUTPUT)
+                );
+                emit!(
+                    buf, cur_rip, Code::Mov_rm64_r64,
+                    mem_base_disp(Register::R11, 0), Register::RAX
+                );
+                if len == 16 {
+                    emit!(
+                        buf, cur_rip, Code::Mov_r64_rm64,
+                        Register::RCX, mem_base_disp(Register::RSP, F16C_OUTPUT + 8)
+                    );
+                    emit!(
+                        buf, cur_rip, Code::Mov_rm64_r64,
+                        mem_base_disp(Register::R11, 8), Register::RCX
+                    );
+                }
+            }
+        }
+        _ => bail!("not an F16C conversion: {:?}", ins.mnemonic()),
+    }
+
+    emit_f16c_epilogue(buf, cur_rip)
+}
+
 fn can_translate(ins: &Instruction) -> bool {
     if try_in_place_avx1(ins).is_some() {
         return true;
@@ -1002,7 +1557,8 @@ fn can_translate(ins: &Instruction) -> bool {
     ) {
         return false;
     }
-    is_broadcast(ins)
+    is_f16c(ins)
+        || is_broadcast(ins)
         || is_fma(ins)
         || is_bmi_or_zcnt(ins)
         || is_avx2_int_or_permute(ins)
@@ -1010,7 +1566,9 @@ fn can_translate(ins: &Instruction) -> bool {
 }
 
 fn emit_translated_ins(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
-    if ins.mnemonic() == Mnemonic::Clzero {
+    if is_f16c(ins) {
+        emit_f16c(buf, cur_rip, ins)
+    } else if ins.mnemonic() == Mnemonic::Clzero {
         emit_clzero(buf, cur_rip, ins)
     } else if ins.mnemonic() == Mnemonic::Movbe {
         emit_movbe(buf, cur_rip, ins)
@@ -1094,31 +1652,6 @@ fn emit0(buf: &mut Vec<u8>, cur_rip: &mut u64, code: Code) -> Result<()> {
     encode_into(buf, cur_rip, &Instruction::with(code))
 }
 
-macro_rules! emit {
-    ($buf:expr, $rip:expr, $code:expr) => {
-        encode_into($buf, $rip, &Instruction::with($code))?
-    };
-    ($buf:expr, $rip:expr, $code:expr, $a:expr) => {{
-        let ins = Instruction::with1($code, $a)
-            .map_err(|e| anyhow::anyhow!("with1 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr) => {{
-        let ins = Instruction::with2($code, $a, $b)
-            .map_err(|e| anyhow::anyhow!("with2 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr) => {{
-        let ins = Instruction::with3($code, $a, $b, $c)
-            .map_err(|e| anyhow::anyhow!("with3 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-    ($buf:expr, $rip:expr, $code:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
-        let ins = Instruction::with4($code, $a, $b, $c, $d)
-            .map_err(|e| anyhow::anyhow!("with4 {:?}: {e:?}", $code))?;
-        encode_into($buf, $rip, &ins)?
-    }};
-}
 
 fn emit_jmp_abs(buf: &mut Vec<u8>, cur_rip: &mut u64, target: u64) -> Result<()> {
     let ins = Instruction::with_branch(Code::Jmp_rel32_64, target)
@@ -3124,7 +3657,7 @@ mod tests {
         bmi2: false,
         fma: false,
         movbe: false,
-        f16c: true,
+        f16c: false,
         clwb: false,
         clzero: false,
         monitorx: false,
@@ -3208,6 +3741,146 @@ mod tests {
         let res = invoke(page);
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
         res
+    }
+
+    #[test]
+    fn f16c_is_statically_lowered_to_baseline_instructions() {
+        // The first encoding is the Sandy Bridge crash-log VCVTPS2PH.
+        // The second is VCVTPH2PS XMM0, XMM1.
+        for bytes in [
+            &[0xC4, 0xE3, 0x79, 0x1D, 0xF0, 0x03][..],
+            &[0xC4, 0xE2, 0x79, 0x13, 0xC1][..],
+        ] {
+            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
+            let ins = decoder.decode();
+            assert!(!ins.is_invalid());
+            assert!(is_f16c(&ins));
+            assert!(is_unsupported(&ins, &IVY_CPU));
+            assert!(can_translate(&ins), "F16C must be lowered before execution");
+
+            let emitted = assemble(0x2000, |buf, rip| emit_f16c(buf, rip, &ins));
+            let mut lowered = Decoder::with_ip(64, &emitted, 0x2000, DecoderOptions::NONE);
+            while lowered.can_decode() {
+                let op = lowered.decode();
+                assert!(!op.is_invalid(), "invalid emitted lowering at {:#x}", op.ip());
+                assert!(!is_unsupported(&op, &IVY_CPU), "unsupported op remains: {:?}", op.mnemonic());
+                assert_ne!(op.mnemonic(), Mnemonic::Ud2);
+            }
+        }
+    }
+
+    #[test]
+    fn native_exec_f16c_ps2ph_lowering() {
+        let bytes = [0xC4, 0xE3, 0x79, 0x1D, 0xF0, 0x03];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
+        let ins = decoder.decode();
+        assert_eq!(ins.mnemonic(), Mnemonic::Vcvtps2ph);
+        // F0 encodes ModRM.reg=XMM6 as source and ModRM.r/m=XMM0 as destination.
+        assert_eq!(ins.op0_register(), Register::XMM0);
+        assert_eq!(ins.op1_register(), Register::XMM6);
+
+        let source = [1.0f32, -2.0, 1.5, 65504.0];
+        let mut output = [0xA5u8; 16];
+        unsafe {
+            run_jit(
+                |buf, rip| {
+                    emit!(
+                        buf,
+                        rip,
+                        Code::VEX_Vmovups_xmm_xmmm128,
+                        Register::XMM6,
+                        mem_base_disp(Register::RCX, 0)
+                    );
+                    encode_into(buf, rip, &ins)?;
+                    emit!(
+                        buf,
+                        rip,
+                        Code::VEX_Vmovups_xmmm128_xmm,
+                        mem_base_disp(Register::RDX, 0),
+                        Register::XMM0
+                    );
+                    emit0(buf, rip, Code::Retnq)
+                },
+                |code| {
+                    let f: extern "C" fn(*const f32, *mut u8) = std::mem::transmute(code);
+                    f(source.as_ptr(), output.as_mut_ptr());
+                },
+            );
+        }
+
+        let expected = [
+            0x00, 0x3c, // 1.0
+            0x00, 0xc0, // -2.0
+            0x00, 0x3e, // 1.5
+            0xff, 0x7b, // 65504.0
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn native_exec_f16c_ph2ps_lowering() {
+        let bytes = [0xC4, 0xE2, 0x79, 0x13, 0xC1];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
+        let ins = decoder.decode();
+        assert_eq!(ins.mnemonic(), Mnemonic::Vcvtph2ps);
+
+        let source = [0x3c00u16, 0xc000, 0x3e00, 0x7c00, 0, 0, 0, 0];
+        let mut output = [0.0f32; 4];
+        unsafe {
+            run_jit(
+                |buf, rip| {
+                    emit!(
+                        buf,
+                        rip,
+                        Code::VEX_Vmovups_xmm_xmmm128,
+                        Register::XMM1,
+                        mem_base_disp(Register::RCX, 0)
+                    );
+                    encode_into(buf, rip, &ins)?;
+                    emit!(
+                        buf,
+                        rip,
+                        Code::VEX_Vmovups_xmmm128_xmm,
+                        mem_base_disp(Register::RDX, 0),
+                        Register::XMM0
+                    );
+                    emit0(buf, rip, Code::Retnq)
+                },
+                |code| {
+                    let f: extern "C" fn(*const u16, *mut f32) = std::mem::transmute(code);
+                    f(source.as_ptr(), output.as_mut_ptr());
+                },
+            );
+        }
+
+        assert_eq!(output[0].to_bits(), 1.0f32.to_bits());
+        assert_eq!(output[1].to_bits(), (-2.0f32).to_bits());
+        assert_eq!(output[2].to_bits(), 1.5f32.to_bits());
+        assert_eq!(output[3], f32::INFINITY);
+    }
+
+    #[test]
+    fn in_place_128_bit_broadcasts_lower_to_avx1() {
+        for (bytes, expected) in [
+            (&[0xC4, 0xE2, 0x79, 0x18, 0xC1][..], Mnemonic::Vpshufd),
+            (&[0xC4, 0xE2, 0x79, 0x58, 0xC1][..], Mnemonic::Vpshufd),
+            (&[0xC4, 0xE2, 0x79, 0x59, 0xC1][..], Mnemonic::Vmovddup),
+        ] {
+            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
+            let original = decoder.decode();
+            assert!(!original.is_invalid());
+            let lowered = try_in_place_avx1(&original).expect("AVX1 equivalent");
+            assert_eq!(lowered.mnemonic(), expected);
+
+            let encoded = encode_fits(&lowered, original.ip(), original.len())
+                .expect("same-length AVX1 encoding");
+            let mut check = Decoder::with_ip(64, &encoded, original.ip(), DecoderOptions::NONE);
+            let decoded = check.decode();
+            assert!(!decoded.is_invalid());
+            assert_eq!(decoded.mnemonic(), expected);
+            assert!(!is_unsupported(&decoded, &IVY_CPU));
+        }
     }
 
     #[test]
@@ -4014,6 +4687,5 @@ mod tests {
         }
     }
 }
-
 
 
