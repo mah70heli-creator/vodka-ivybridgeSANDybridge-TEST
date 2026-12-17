@@ -21,7 +21,7 @@ concurrency:
 jobs:
   build:
     name: Build VODKA for Windows x64
-    runs-on: windows-2025
+    runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - name: Check out source
@@ -60,4 +60,3 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-# Build trigger refresh: keeps manual workflow_dispatch available on compatibility branches.
