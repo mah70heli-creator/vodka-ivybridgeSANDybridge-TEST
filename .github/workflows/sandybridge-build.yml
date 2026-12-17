@@ -59,3 +59,5 @@ jobs:
           path: target/release/vodka.exe
           if-no-files-found: error
           retention-days: 14
+
+# Build trigger refresh: keeps manual workflow_dispatch available on compatibility branches.
