@@ -9,6 +9,7 @@ on:
       - "apps/**"
       - "crates/**"
       - ".github/workflows/vodka-windows-build.yml"
+      - "README.md"
 
 jobs:
   build-windows:
