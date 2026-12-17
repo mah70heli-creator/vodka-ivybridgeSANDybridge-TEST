@@ -9,12 +9,12 @@ const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
-/// Seconds between looks and whether views are taken out; `None` off.
+/// Seconds between looks and whether views are taken out; `None` off.\n/// The default 20 s interval starts reclaiming cold NVIDIA DXCache mappings\n/// sooner on low-RAM systems; users can still override it with the env var.
 fn switch() -> Option<(u64, bool)> {
     let v = std::env::var("LARP_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
     match v.trim() {
         "report" => Some((60, false)),
-        "1" => Some((60, true)),
+        "1" => Some((20, true)),
         s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),
     }
 }
