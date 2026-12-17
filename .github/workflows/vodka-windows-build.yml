@@ -1,0 +1,36 @@
+name: VODKA Windows compile
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "apps/**"
+      - "crates/**"
+      - ".github/workflows/vodka-windows-build.yml"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build VODKA executable
+        run: cargo build --workspace --release --target x86_64-pc-windows-msvc
+      - name: Locate executable
+        shell: pwsh
+        run: |
+          Get-ChildItem target/x86_64-pc-windows-msvc/release -Filter *.exe
+      - name: Upload executable and build outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-windows-release
+          path: |
+            target/x86_64-pc-windows-msvc/release/*.exe
+            target/x86_64-pc-windows-msvc/release/*.dll
+          if-no-files-found: error
+          retention-days: 14
