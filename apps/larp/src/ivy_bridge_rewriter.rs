@@ -276,6 +276,10 @@ pub(crate) unsafe fn rewrite_sections(
                 && next_ins.ip() == ins.next_ip()
                 && !branch_targets.contains(&next_ins.ip())
                 && can_fuse_neighbor(next_ins, cpu)
+                // Never copy an unsupported neighbor into a trampoline unchanged.
+                // It must either have an in-place AVX1 equivalent or be handled by
+                // the out-of-line translator before it can be fused.
+                && (!is_unsupported(next_ins, cpu) || can_translate(next_ins))
                 && ins.len() + next_ins.len() >= 5
             {
                 let mut pair = vec![*ins];
