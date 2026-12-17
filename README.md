@@ -273,3 +273,8 @@ VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its ups
 
 
 <!-- GitHub Actions Windows build trigger -->
+
+
+## 8 GiB RAM + RTX 3050 profile
+
+For an 8 GiB system with an RTX 3050 8 GiB, use the conservative launcher profile in `profiles/8gb-rtx3050.cmd` from the VODKA install directory. It sets a 1 GiB host-RAM floor for optional GPU copies, limits in-world pipeline workers to 2, enables lazy pipeline replay, retains only the base graphics pipeline cache, and preloads previously drawn pipelines only. These choices favor memory headroom and reduce startup/preload pressure; lazy replay can cause occasional gameplay shader hitches. They do not guarantee a particular FPS, and system RAM and GPU VRAM are separate pools. If the game is already smooth, keep the default settings instead.
