@@ -24,6 +24,8 @@ Packages a checkout with uncommitted changes, including untracked files (test bu
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
+    [ValidateSet('sandybridge', 'haswell')]
+    [string]$CpuTarget = 'sandybridge',
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -35,6 +37,12 @@ if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
 }
+
+# Sandy Bridge is the compatibility target; Haswell enables native AVX2/FMA/BMI.
+# The Haswell package is deliberately separate and must only run on AVX2-capable CPUs.
+$rustCpuTarget = $CpuTarget
+$package = if ($CpuTarget -eq 'haswell') { 'vodka-win64-avx2' } else { 'vodka-win64' }
+$setupName = if ($CpuTarget -eq 'haswell') { 'VODKA-AVX2-Setup.exe' } else { 'VODKA-Setup.exe' }
 
 # PowerShell 7 binds a $null argument to an empty string, so SetEnvironmentVariable
 # would leave a variable set to "" instead of removing it. Cargo rejects an empty
@@ -141,7 +149,9 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
 }
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
-if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
+if (-not $TargetDir) {
+    $TargetDir = if ($CpuTarget -eq 'haswell') { Join-Path $repo 'target-avx2' } else { Join-Path $repo 'target' }
+}
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $launcherTargetDir = Join-Path $TargetDir 'launcher'
 $targetTriple = 'x86_64-pc-windows-msvc'
@@ -226,7 +236,7 @@ if ($SkipBuild) {
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=sandybridge'
+        RUSTFLAGS = "-C target-cpu=$rustCpuTarget"
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
@@ -311,9 +321,7 @@ foreach ($source in $sources) {
     }
 }
 
-$package = 'vodka-win64'
 $zipName = "$package.zip"
-$setupName = 'VODKA-Setup.exe'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
