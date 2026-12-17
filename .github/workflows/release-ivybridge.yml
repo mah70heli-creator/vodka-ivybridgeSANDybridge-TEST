@@ -1,10 +1,13 @@
 name: Release (no AVX2 build)
 
-# Builds vodka.exe for CPUs without AVX2 (target-cpu=sandybridge, see IVYBRIDGE.md)
-# with upstream's own scripts\build-release.ps1 and publishes the portable zip as a
-# pre-release. Run it from the Actions tab: "Run workflow", enter a tag.
+# Builds vodka.exe for CPUs without AVX2 (target-cpu=sandybridge, see IVYBRIDGE.md).
+# Pushes to the compatibility branch produce a downloadable CI artifact; manual
+# dispatches also publish a tagged pre-release.
 
 on:
+  push:
+    branches:
+      - fix/unsupported-fusion-sandybridge
   workflow_dispatch:
     inputs:
       tag:
@@ -33,9 +36,19 @@ jobs:
         run: npm install --global pnpm@11.21.0
       - name: Build the portable package
         run: .\scripts\build-release.ps1 -SkipInstaller
+      - name: Choose artifact tag
+        id: package
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = '${{ inputs.tag }}'
+          } else {
+            $sha = $env:GITHUB_SHA
+            $tag = "ci-$($sha.Substring(0, 12))"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Name and hash the zip
         run: |
-          $tag = '${{ inputs.tag }}'
+          $tag = '${{ steps.package.outputs.tag }}'
           $zip = "dist\vodka-ivybridge-$tag-win64.zip"
           Copy-Item dist\vodka-win64.zip $zip
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
@@ -43,11 +56,12 @@ jobs:
           Get-Content dist\SHA256-ivybridge.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: vodka-ivybridge-win64
+          name: vodka-ivybridge-${{ steps.package.outputs.tag }}
           path: |
             dist/vodka-ivybridge-*-win64.zip
             dist/SHA256-ivybridge.txt
       - name: Publish the pre-release
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
