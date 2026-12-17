@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -86,7 +86,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: OnceLock<RwLock<HashMap<[u8; 32], Arc<Shader>>>> = OnceLock::new();
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -139,10 +139,13 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
-    let snapshot: Vec<Arc<Shader>> = {
-        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
-    };
+    let snapshot: Vec<Arc<Shader>> = SHADERS
+        .get()
+        .map(|table| {
+            let guard = table.read().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
+        })
+        .unwrap_or_default();
     let mut count = 0u64;
     let mut freed = 0u64;
     for s in &snapshot {
@@ -168,8 +171,22 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// Replay has already hashed the full container when indexing the file.
 fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
+    let key = *full.as_bytes();
+    let table = SHADERS.get_or_init(|| RwLock::new(HashMap::new()));
+
+    // The overwhelming majority of pipeline shader lookups are cache hits.
+    // Let those proceed concurrently; only a miss needs the exclusive lock.
+    if let Some(shader) = table
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return shader;
+    }
+
+    let mut shaders = table.write().unwrap_or_else(|e| e.into_inner());
+    match shaders.entry(key) {
         // On a hit the guard drops before the unused replay bytes are freed.
         Entry::Occupied(entry) => Arc::clone(entry.get()),
         Entry::Vacant(entry) => {
