@@ -5,6 +5,7 @@ on:
     branches:
       - feature/f16c-sandybridge
       - feature/hdd-streaming-smoothness
+      - feature/ssd-asset-streaming-helper
   pull_request:
     branches:
       - main
