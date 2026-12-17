@@ -29,3 +29,19 @@ Sandy Bridge (Core i7-2700K and similar) lacks F16C, which Ivy Bridge added. On 
   MXCSR.RC when imm8[2] is set; the emulation does the same.
 - Not tested on Windows or on a Sandy Bridge CPU. Each trapped instruction costs a software exception, so code that
   uses F16C in a hot loop will be slow; the next step would be a trampoline translation instead of a trap.
+
+
+## Native AVX2 build
+
+The release script can also produce a separate Haswell-class binary with native AVX2,
+FMA and BMI instructions:
+
+```powershell
+.\\scripts\\build-release.ps1 -CpuTarget haswell -SkipInstaller
+```
+
+This writes `dist\\vodka-win64-avx2.zip` and uses a separate `target-avx2` Cargo
+output directory by default. Run this package only on a CPU that supports AVX2
+(Haswell/Excavator or newer). It is not compatible with Sandy Bridge. The default
+`-CpuTarget sandybridge` build remains the compatibility package for the i7-2700K;
+it uses native SSE4.2/AVX1 and translates instructions the CPU lacks.
