@@ -1,0 +1,44 @@
+name: Build native AVX2 release
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/build-release.ps1'
+      - '.github/workflows/build-avx2.yml'
+      - 'apps/**'
+      - 'crates/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Build native AVX2 package
+        run: .\\scripts\\build-release.ps1 -CpuTarget haswell -SkipInstaller
+      - name: Hash package
+        run: |
+          $zip = 'dist\\vodka-win64-avx2.zip'
+          if (-not (Test-Path $zip)) { throw "AVX2 package missing: $zip" }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          "$hash  vodka-win64-avx2.zip" | Set-Content -Encoding ascii dist\\SHA256-avx2.txt
+          Get-Content dist\\SHA256-avx2.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-native-avx2-win64
+          path: |
+            dist/vodka-win64-avx2.zip
+            dist/SHA256-avx2.txt
+          if-no-files-found: error
