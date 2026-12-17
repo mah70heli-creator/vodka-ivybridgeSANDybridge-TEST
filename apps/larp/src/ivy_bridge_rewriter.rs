@@ -1245,6 +1245,35 @@ fn mem_from_ins(ins: &Instruction, extra_disp: i64, sp_off: i64) -> Result<Memor
 }
 
 fn emit_relocated_ins(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction, sp_off: i64) -> Result<()> {
+    // A RIP-relative operand is tied to the original instruction address. A
+    // trampoline can be more than +/-2 GiB from its target even when the
+    // original instruction could reach it. Rebase vector-only instructions
+    // through a preserved scratch GPR instead of asking the encoder to keep
+    // an out-of-range RIP displacement.
+    if ins.is_ip_rel_memory_operand()
+        && (0..ins.op_count()).all(|op| {
+            ins.op_kind(op) != OpKind::Register
+                || ins.op_register(op).is_xmm()
+                || ins.op_register(op).is_ymm()
+        })
+    {
+        if ins.memory_base() != Register::RIP {
+            bail!("unsupported EIP-relative vector operand at {:#x}", ins.ip());
+        }
+        let target = ins.ip_rel_memory_address();
+        let scratch = pick_gpr(&ins_forbidden_regs(ins));
+        emit!(buf, cur_rip, Code::Push_r64, scratch);
+        emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, target);
+        let mut copy = *ins;
+        copy.set_memory_base(scratch);
+        copy.set_memory_index(Register::None);
+        copy.set_memory_displacement64(0);
+        copy.set_memory_displ_size(0);
+        encode_into(buf, cur_rip, &copy)?;
+        emit!(buf, cur_rip, Code::Pop_r64, scratch);
+        return Ok(());
+    }
+
     if sp_off == 0 || ins.memory_base() != Register::RSP {
         return encode_into(buf, cur_rip, ins);
     }
@@ -3120,6 +3149,51 @@ mod tests {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
     };
+
+    #[test]
+    fn relocated_rip_relative_vector_memory_uses_a_preserved_scratch_register() {
+        let source_ip = 0x1_0000_0000u64;
+        let target = source_ip + 0x4000;
+        let ins = Instruction::with3(
+            Code::VEX_Vorps_ymm_ymm_ymmm256,
+            Register::YMM0,
+            Register::YMM1,
+            MemoryOperand::new(
+                Register::RIP,
+                Register::None,
+                1,
+                target as i64,
+                4,
+                false,
+                Register::None,
+            ),
+        )
+        .unwrap();
+        let trampoline_ip = 0x0000_7000_0000_0000u64;
+        let mut bytes = Vec::new();
+        let mut rip = trampoline_ip;
+        emit_relocated_ins(&mut bytes, &mut rip, &ins, 0).unwrap();
+
+        let mut decoder = Decoder::with_ip(64, &bytes, trampoline_ip, DecoderOptions::NONE);
+        let push = decoder.decode();
+        let load_address = decoder.decode();
+        let vector_op = decoder.decode();
+        let pop = decoder.decode();
+
+        assert_eq!(push.code(), Code::Push_r64);
+        let scratch = push.op0_register();
+        assert_ne!(scratch, Register::RSP);
+        assert_eq!(load_address.code(), Code::Mov_r64_imm64);
+        assert_eq!(load_address.op0_register(), scratch);
+        assert_eq!(load_address.immediate64(), target);
+        assert_eq!(vector_op.code(), Code::VEX_Vorps_ymm_ymm_ymmm256);
+        assert_eq!(vector_op.memory_base(), scratch);
+        assert_eq!(vector_op.memory_index(), Register::None);
+        assert_eq!(vector_op.memory_displacement64(), 0);
+        assert_eq!(pop.code(), Code::Pop_r64);
+        assert_eq!(pop.op0_register(), scratch);
+        assert!(!decoder.can_decode());
+    }
 
     const IVY_CPU: CpuSupport = CpuSupport {
         lzcnt: false,
