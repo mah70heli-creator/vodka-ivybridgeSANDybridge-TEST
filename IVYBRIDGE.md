@@ -29,3 +29,27 @@ Sandy Bridge (Core i7-2700K and similar) lacks F16C, which Ivy Bridge added. On 
   MXCSR.RC when imm8[2] is set; the emulation does the same.
 - Not tested on Windows or on a Sandy Bridge CPU. Each trapped instruction costs a software exception, so code that
   uses F16C in a hot loop will be slow; the next step would be a trampoline translation instead of a trap.
+
+## F16C lowering paths (`ivy_bridge_rewriter.rs`)
+
+F16C conversions are rewritten at load time into a trampoline (the UD2 trap path above is only a fallback). Three
+lowerings exist, chosen per instruction by `emit_f16c`:
+
+- **Vector `VCVTPH2PS`** (`emit_f16c_ph2ps_vector`): branch-free AVX1, four lanes at a time, no `PUSHFQ`/`POPFQ`, no
+  general-purpose register saves. Used for every VEX-encoded form (XMM/YMM destination, register or memory source).
+- **Vector `VCVTPS2PH`** (`emit_f16c_ps2ph_vector`): same style, for the static rounding modes (`imm8` bit 2 clear).
+  Rounding is done in integer arithmetic and, for half subnormals, by exact scaling plus a manual round decision,
+  so MXCSR.RC / DAZ / FTZ cannot influence the result, as on hardware.
+- **Scalar lowering** (`emit_f16c_scalar`): the previous per-lane code. Still used for `VCVTPS2PH` with `imm8` bit 2 set
+  (round using the live MXCSR.RC) and for any non-VEX encoding.
+
+Verification done on an F16C-capable machine by executing the emitted machine code and comparing with the hardware
+instruction: all 65,536 half inputs for every `VCVTPH2PS` form and MXCSR DAZ/FTZ/RC state; all 2^32 float inputs for
+`VCVTPS2PH` in all four rounding modes under several MXCSR states; XMM/YMM/memory/RSP-based/high-register forms, with
+checks that no other vector register, general register or arithmetic flag changes. The CI tests
+`native_exec_f16c_ph2ps_vector_matches_hardware_for_all_halves` and `native_exec_f16c_ps2ph_vector_matches_hardware`
+repeat a (sampled, for `VCVTPS2PH`) comparison through the real rewriter on the runner.
+
+Measured on a non-Sandy-Bridge CPU, one conversion (emitted code in a tight loop): `VCVTPH2PS` XMM 19.7 ns -> 2.5 ns,
+YMM 23.1 -> 4.3 ns; `VCVTPS2PH` XMM RNE 19.7 -> 3.7 ns, YMM 24.9 -> 7.0 ns. Not measured on a Sandy Bridge CPU or on
+the title itself; how much of a frame this is depends on how often the title converts half floats.
