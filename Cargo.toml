@@ -71,6 +71,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# One LLVM codegen unit per crate improves optimization opportunities with fat LTO.
+# This trades build time for runtime performance; retain the generic x86-64 target for older CPUs.
+codegen-units = 1
 # Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
 lto = "fat"
 
