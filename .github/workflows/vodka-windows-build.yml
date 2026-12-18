@@ -10,6 +10,7 @@ on:
       - "crates/**"
       - ".github/workflows/vodka-windows-build.yml"
       - "README.md"
+      - "profiles/**"
 
 jobs:
   build-windows:
@@ -33,5 +34,6 @@ jobs:
           path: |
             target/x86_64-pc-windows-msvc/release/*.exe
             target/x86_64-pc-windows-msvc/release/*.dll
+            profiles/max-fps-rtx3050-8gb.cmd
           if-no-files-found: error
           retention-days: 14
