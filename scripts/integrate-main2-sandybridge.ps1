@@ -74,9 +74,6 @@ $consoleNew = $consoleOld + $nl +
     '        && unsafe { crate::ud2_traps::emulate(ctx) }' + $nl +
     '    {' + $nl +
     '        return -1;' + $nl +
-    '    }' + $nl +
-    '    if unsafe { crate::ud2_traps::emulate_faulting(ctx) } {' + $nl +
-    '        return -1;' + $nl +
     '    }'
 Replace-Once 'crates/larp-loader/src/console_insn.rs' $consoleOld $consoleNew
 
