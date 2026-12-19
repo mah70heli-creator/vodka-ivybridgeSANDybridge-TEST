@@ -53,3 +53,26 @@ repeat a (sampled, for `VCVTPS2PH`) comparison through the real rewriter on the 
 Measured on a non-Sandy-Bridge CPU, one conversion (emitted code in a tight loop): `VCVTPH2PS` XMM 19.7 ns -> 2.5 ns,
 YMM 23.1 -> 4.3 ns; `VCVTPS2PH` XMM RNE 19.7 -> 3.7 ns, YMM 24.9 -> 7.0 ns. Not measured on a Sandy Bridge CPU or on
 the title itself; how much of a frame this is depends on how often the title converts half floats.
+
+## Flag-neutral BMI lowerings
+
+`SHLX`, `SHRX`, `SARX`, `RORX`, `MULX`, `PEXT` and `PDEP` leave RFLAGS untouched, but the instructions they are lowered to
+(`SHL r, CL`, `ROR`, `MUL`, `BT`, ...) do not, so each lowering used to wrap itself in `PUSHFQ`/`POPFQ`.
+
+- Before planning, the rewriter now checks (`arith_flags_dead_after`) whether the code that follows certainly overwrites
+  all of CF/PF/AF/ZF/SF/OF before anything can read them. The scan stops conservatively at any branch, call, return,
+  interrupt, gap in the decoded stream or after 32 instructions, and never counts shifts, rotates or REP string
+  operations as a write (they can leave the flags alone). Where the flags are dead, the lowering skips the save/restore
+  and, for `SHLX`/`SHRX`/`SARX`/`RORX`, becomes `mov dst, src` + one shift (`SHLX` with the count already in CL is two
+  instructions). Everywhere else the previous flag-preserving sequence is emitted unchanged.
+- `PEXT`/`PDEP` no longer branch on every source bit; each iteration is branch-free.
+
+Checked by executing the emitted code on a BMI2 machine against the real instructions: SHLX/SHRX/SARX (32/64-bit,
+register and memory sources, every aliasing combination of destination, source and count including RCX), RORX, MULX
+(including `hi == lo`), PEXT and PDEP with dense, sparse, empty and full masks. Both paths are run; the flag-preserving
+path is checked to leave CF/PF/AF/ZF/SF/OF intact, and every general register is compared. Roughly 1.5 million cases.
+`flag_liveness_after_flag_neutral_bmi` and `native_exec_bmi_flag_neutral_lowerings_on_both_paths` repeat the logic checks
+in CI.
+
+Measured per instruction on a non-Sandy-Bridge CPU: `SHLX`/`SHRX`/`RORX` with dead flags 10 ns -> 1.4-1.7 ns; with live
+flags unchanged (~10 ns); `PEXT` 186 -> 54 ns and `PDEP` 155 -> 52 ns for a 32-bit-dense mask.
