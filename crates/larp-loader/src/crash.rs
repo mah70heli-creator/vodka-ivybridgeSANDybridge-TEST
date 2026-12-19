@@ -508,10 +508,6 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         if crate::ud2_traps::has_traps() && unsafe { crate::ud2_traps::emulate(ctx) } {
             return -1;
         }
-        // SAFETY: fallback decoding is bounded to the current page.
-        if unsafe { crate::ud2_traps::emulate_faulting(ctx) } {
-            return -1;
-        }
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {

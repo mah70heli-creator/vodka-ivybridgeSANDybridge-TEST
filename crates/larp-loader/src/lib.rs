@@ -23,6 +23,8 @@
 
 pub mod callhook;
 mod console_insn;
+#[cfg(any(windows, test))]
+mod f16_soft;
 mod crash;
 mod parachute_guard;
 mod detour;
