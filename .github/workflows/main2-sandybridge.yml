@@ -1,0 +1,101 @@
+name: VODKA main2 Sandy/Ivy Bridge integration
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/integrate-main2-sandybridge.ps1'
+      - '.github/workflows/main2-sandybridge.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: main2-sandybridge-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Integrate and build VODKA v0.8.1 for Sandy/Ivy Bridge
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTFLAGS: -C target-cpu=sandybridge
+      VODKA_BUILD_ID: main2-sandybridge-${{ github.run_id }}
+    steps:
+      - name: Check out translator source from this fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: translator-source
+          persist-credentials: false
+
+      - name: Check out exact VODKA main2 snapshot (v0.8.1)
+        uses: actions/checkout@v4
+        with:
+          repository: skuza-oss/vodka
+          ref: da4549a766325faecbd58d7c0b830b1614d2b44b
+          path: workspace
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: workspace -> workspace/target
+
+      - name: Port translator into main2 source
+        run: |
+          & "$env:GITHUB_WORKSPACE\translator-source\scripts\integrate-main2-sandybridge.ps1" `
+            -Workspace "$env:GITHUB_WORKSPACE\workspace" `
+            -TranslatorSource "$env:GITHUB_WORKSPACE\translator-source"
+
+      - name: Build VODKA main2 with Sandy Bridge baseline
+        working-directory: workspace
+        run: cargo build --locked --release -p larp
+
+      - name: Test instruction rewriting and loader
+        working-directory: workspace
+        run: |
+          cargo test --locked --release -p larp ivy_bridge_rewriter -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Ivy/Sandy Bridge rewriter tests failed.' }
+          cargo test --locked --release -p larp-loader
+          if ($LASTEXITCODE -ne 0) { throw 'Loader tests failed.' }
+
+      - name: Package VODKA main2 executable
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'workspace\dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'workspace\target\release\vodka.exe'
+          if (-not (Test-Path $exe)) { throw "Build did not produce $exe" }
+          Compress-Archive -Path $exe -DestinationPath (Join-Path $dist 'vodka-main2-sandybridge-win64.zip') -Force
+          Get-FileHash (Join-Path $dist 'vodka-main2-sandybridge-win64.zip') -Algorithm SHA256 | Format-List
+
+      - name: Upload integrated executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-main2-sandybridge-win64
+          path: workspace/dist/vodka-main2-sandybridge-win64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish integrated main2 source branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK_REPOSITORY: ${{ github.repository }}
+        run: |
+          git -C workspace switch -c vodka-main2-sandybridge
+          git -C workspace config user.name 'github-actions[bot]'
+          git -C workspace config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C workspace add -A
+          git -C workspace commit -m 'Integrate Sandy/Ivy Bridge translator into VODKA main2 v0.8.1'
+          git -C workspace remote add fork "https://github.com/$env:FORK_REPOSITORY.git"
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git -C workspace -c "http.extraheader=AUTHORIZATION: basic $auth" push fork HEAD:refs/heads/vodka-main2-sandybridge
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the integrated source branch to this fork.' }
