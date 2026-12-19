@@ -1,0 +1,47 @@
+name: hielo — VODKA Sandy/Ivy Bridge translator build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'scripts/build-release.ps1'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/hielo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-sandybridge:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Build VODKA portable package (Sandy Bridge target)
+        run: .\scripts\build-release.ps1 -SkipInstaller
+      - name: Verify package exists and hash
+        run: |
+          if (-not (Test-Path dist\vodka-win64.zip)) { throw 'Portable build package was not produced.' }
+          Get-FileHash -Algorithm SHA256 dist\vodka-win64.zip
+      - name: Upload translator build
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-sandybridge-translator-win64
+          path: dist/vodka-win64.zip
+          if-no-files-found: error
+          retention-days: 14
