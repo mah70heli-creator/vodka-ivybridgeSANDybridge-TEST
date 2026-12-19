@@ -24,6 +24,7 @@ function Copy-TranslatorFile([string]$RelativePath) {
 Copy-TranslatorFile 'apps/larp/src/ivy_bridge.rs'
 Copy-TranslatorFile 'apps/larp/src/ivy_bridge_rewriter.rs'
 Copy-TranslatorFile 'crates/larp-loader/src/ud2_traps.rs'
+Copy-TranslatorFile 'crates/larp-loader/src/f16_soft.rs'
 
 Replace-Once 'Cargo.toml' 'iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }' 'iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "encoder", "instr_info"] }'
 Replace-Once 'apps/larp/Cargo.toml' 'tracing.workspace = true' ("tracing.workspace = true" + $nl + "iced-x86.workspace = true")
@@ -61,6 +62,7 @@ if (-not $newTls.Contains('pub struct CodeSlab')) {
 }
 
 Replace-Once 'crates/larp-loader/src/lib.rs' ("mod tls;" + $nl) ("mod tls;" + $nl + "mod ud2_traps;" + $nl)
+Replace-Once 'crates/larp-loader/src/lib.rs' ("mod detour;" + $nl) ("mod detour;" + $nl + "#[cfg(any(windows, test))]" + $nl + "mod f16_soft;" + $nl)
 Replace-Once 'crates/larp-loader/src/lib.rs' 'pub use tls::title_tls_index;' ('pub use tls::{CodeSlab, patch_code, title_tls_index};' + $nl + 'pub use ud2_traps::register_ud2_traps;')
 
 $consoleOld = '    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };'
