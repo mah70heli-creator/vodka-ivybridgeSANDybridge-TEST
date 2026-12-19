@@ -607,3 +607,56 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_copies_keep_both_slabs_and_tail_mips_distinct() {
+        // The GFX10 cloud fixture from #991, through the entry points used
+        // by the title. Write every mip before reading back any of them.
+        let desc = ResourceDesc {
+            dimension: TEXTURE_3D,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 32,
+            mips: 0,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_64KB_S.0,
+            flags: 0,
+        };
+        let mut this = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut this), S_OK);
+        let mut out = std::mem::MaybeUninit::<LayoutOut>::uninit();
+        assert_eq!(layout(this, out.as_mut_ptr()), S_OK);
+        // SAFETY: layout initialized every field on success.
+        let info = unsafe { out.assume_init() };
+        assert_eq!((info.mips, info.planes, info.size), (7, 1, 0xc0000));
+        assert_eq!(info.plane[0].standard_mips, 2);
+        assert_eq!(info.plane[0].slice_size, 0x60000);
+        let mut tiled = vec![0; info.size as usize];
+        let mut inputs = Vec::new();
+        for i in 0..info.mips {
+            let row = 4 * (64 >> i);
+            let pitch = row * (64 >> i);
+            let depth = (32u32 >> i).max(1);
+            assert_eq!(info.plane[0].mips[i as usize].depth_or_array, depth);
+            let data: Vec<u8> = (0..pitch * depth)
+                .map(|n| (n / pitch + i * 32 + n % 251) as u8)
+                .collect();
+            assert_eq!(copy_into(this, tiled.as_mut_ptr(), 0, i, data.as_ptr(), row, pitch), S_OK);
+            inputs.push((i, data, row, pitch));
+        }
+        assert_eq!(element_offset(this, 0, 0, 0, 0, 16, 0, std::ptr::null_mut()), 0x80000);
+        for (i, data, row, pitch) in inputs {
+            let mut read = vec![0; data.len()];
+            assert_eq!(copy_from(this, read.as_mut_ptr(), 0, i, 0, tiled.as_ptr(), row, pitch), S_OK);
+            assert!(read == data, "volume mip {i} changed");
+        }
+        assert_eq!(release(this), 0);
+    }
+}

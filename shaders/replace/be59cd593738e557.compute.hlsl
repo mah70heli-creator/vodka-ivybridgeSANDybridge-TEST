@@ -918,23 +918,18 @@ void comp_main()
                                         uint _2858;
                                         bool _2884;
                                         {
-                                            bool _1585;
-                                            float _1586;
-                                            uint _1587;
+                                            bool _1585 = false;
+                                            float _1586 = 0.0f;
+                                            uint _1587 = 0u;
                                             if (_1569)
                                             {
-                                                uint _1580 = _1538.CommittedStatus();
-                                                float _1582 = _1538.CommittedRayT();
-                                                uint _1583 = _1538.CommittedGeometryIndex();
-                                                _1585 = _1580 == 1u;
-                                                _1586 = _1582;
-                                                _1587 = _1583 << 8u;
+                                                _1585 = _1538.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                _1586 = _1538.CommittedRayT();
                                             }
-                                            else
+                                            [branch]
+                                            if (_1585)
                                             {
-                                                _1585 = false;
-                                                _1586 = 0.0f;
-                                                _1587 = 0u;
+                                                _1587 = _1538.CommittedGeometryIndex() << 8u;
                                             }
                                             uint _1590 = uint(_1585);
                                             uint _1591 = _1585 ? asuint(_1586) : _1316;
@@ -1259,23 +1254,18 @@ void comp_main()
                                             bool _2877;
                                             bool _2891;
                                             {
-                                                bool _1913;
-                                                float _1914;
-                                                uint _1915;
+                                                bool _1913 = false;
+                                                float _1914 = 0.0f;
+                                                uint _1915 = 0u;
                                                 if (_1899)
                                                 {
-                                                    uint _1908 = _1868.CommittedStatus();
-                                                    float _1910 = _1868.CommittedRayT();
-                                                    uint _1911 = _1868.CommittedGeometryIndex();
-                                                    _1913 = _1908 == 1u;
-                                                    _1914 = _1910;
-                                                    _1915 = _1911 << 8u;
+                                                    _1913 = _1868.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                    _1914 = _1868.CommittedRayT();
                                                 }
-                                                else
+                                                [branch]
+                                                if (_1913)
                                                 {
-                                                    _1913 = false;
-                                                    _1914 = 0.0f;
-                                                    _1915 = 0u;
+                                                    _1915 = _1868.CommittedGeometryIndex() << 8u;
                                                 }
                                                 uint _1917 = _1913 ? _1915 : 0u;
                                                 uint _1918 = uint(_1913);
@@ -1406,23 +1396,18 @@ void comp_main()
                                                         uint _2819;
                                                         bool _2896;
                                                         {
-                                                            bool _1989;
-                                                            float _1990;
-                                                            uint _1991;
+                                                            bool _1989 = false;
+                                                            float _1990 = 0.0f;
+                                                            uint _1991 = 0u;
                                                             if (_1975)
                                                             {
-                                                                uint _1984 = _1956.CommittedStatus();
-                                                                float _1986 = _1956.CommittedRayT();
-                                                                uint _1987 = _1956.CommittedGeometryIndex();
-                                                                _1989 = _1984 == 1u;
-                                                                _1990 = _1986;
-                                                                _1991 = _1987 << 8u;
+                                                                _1989 = _1956.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                                _1990 = _1956.CommittedRayT();
                                                             }
-                                                            else
+                                                            [branch]
+                                                            if (_1989)
                                                             {
-                                                                _1989 = false;
-                                                                _1990 = 0.0f;
-                                                                _1991 = 0u;
+                                                                _1991 = _1956.CommittedGeometryIndex() << 8u;
                                                             }
                                                             _2809 = uint(_1989);
                                                             _2811 = _1939;

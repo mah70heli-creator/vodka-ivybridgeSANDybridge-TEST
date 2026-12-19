@@ -353,8 +353,19 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
 /// Keep the text lists streaming too. Repeated lines after a failed
 /// append are harmless because the reader collects them into a set.
 fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    // A kill can cut the last line short. End it so the next key stands
+    // alone, preserving even a complete key missing only its newline.
+    let torn = file.seek(SeekFrom::End(0))? > 0 && {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        last != [b'\n']
+    };
     let mut out = BufWriter::new(file);
+    if torn {
+        out.write_all(b"\n")?;
+    }
     for key in keys {
         writeln!(out, "{key}")?;
     }
@@ -363,7 +374,39 @@ fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
 
 fn read_keys(path: &Path) -> HashSet<String> {
     let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
-    BufReader::new(file).lines().map_while(Result::ok).filter(|line| !line.is_empty()).collect()
+    read_key_lines(BufReader::new(file))
+}
+
+// Adapted from hodenbaer #1521 (dd6bfd84), following HailLucifer666 #1090.
+fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
+    // Both files contain the 32 lowercase hex digits of key_of or quad_key.
+    // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
+    // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
+    // key without a terminator. Stop on a real read error.
+    const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
+    let mut keys = HashSet::new();
+    let mut buf = Vec::with_capacity(MAX_LINE);
+    loop {
+        buf.clear();
+        match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(MAX_LINE) => {
+                if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            let key = std::str::from_utf8(line).expect("ASCII hex");
+            if !keys.contains(key) {
+                keys.insert(key.to_owned());
+            }
+        }
+    }
+    keys
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -378,7 +421,9 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let disk = match disk.as_mut() {
         Some(disk) => disk,
         None if !waiting() => return None,
-        None => match load_disk(dir) {
+        // A metadata checkpoint can beat the first blob writer, and some
+        // drivers never return a blob. The history needs its own directory.
+        None => match std::fs::create_dir_all(dir).and_then(|()| load_disk(dir)) {
             Ok(index) => disk.insert(index),
             Err(e) => return Some(Err(e)),
         },
@@ -458,7 +503,10 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
 const BATCH_BYTES: usize = 16 * IO_BUFFER;
 const BATCH_RECORDS: usize = 4096;
 
-fn parse_shaders(input: impl Read) -> io::Result<(HashMap<String, StoredShader>, u64)> {
+fn parse_shaders(
+    input: impl Read,
+    needed: Option<&HashSet<&str>>,
+) -> io::Result<(HashMap<String, StoredShader>, u64)> {
     let mut stored = HashMap::new();
     let mut batch = Vec::new();
     let mut bytes = 0;
@@ -469,12 +517,12 @@ fn parse_shaders(input: impl Read) -> io::Result<(HashMap<String, StoredShader>,
         bytes += body.len();
         batch.push(std::mem::take(body));
         if batch.len() == BATCH_RECORDS || bytes >= BATCH_BYTES {
-            index_shader_batch(&mut stored, &mut batch, bytes, threads);
+            index_shader_batch(&mut stored, &mut batch, bytes, threads, needed);
             bytes = 0;
         }
         true
     })?;
-    index_shader_batch(&mut stored, &mut batch, bytes, threads);
+    index_shader_batch(&mut stored, &mut batch, bytes, threads, needed);
     Ok((stored, whole))
 }
 
@@ -485,9 +533,14 @@ fn index_shader_batch(
     batch: &mut Vec<Vec<u8>>,
     bytes: usize,
     max_threads: usize,
+    needed: Option<&HashSet<&str>>,
 ) {
     let mut insert = |hash: blake3::Hash, container| {
-        stored.insert(hash.to_hex()[..16].to_owned(), StoredShader::Bytes(hash, container));
+        let hex = hash.to_hex();
+        let key = &hex[..16];
+        if needed.is_none_or(|keys| keys.contains(key)) {
+            stored.insert(key.to_owned(), StoredShader::Bytes(hash, container));
+        }
     };
     let threads = max_threads.min(batch.len() / 64);
     if threads <= 1 || bytes < 256 * 1024 {
@@ -540,9 +593,22 @@ impl StoredShader {
 /// The container of every shader a listed creation names, by its hash as
 /// logged; empty with no cache folder or no file.
 pub(crate) fn containers() -> HashMap<String, StoredShader> {
+    load_containers(None)
+}
+
+/// Keep only requested containers between batches. Later records can
+/// replace an earlier short hash, so a nonempty request scans to the end.
+pub(crate) fn selected_containers(needed: &HashSet<&str>) -> HashMap<String, StoredShader> {
+    if needed.is_empty() {
+        return HashMap::new();
+    }
+    load_containers(Some(needed))
+}
+
+fn load_containers(needed: Option<&HashSet<&str>>) -> HashMap<String, StoredShader> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
     let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return HashMap::new() };
-    parse_shaders(BufReader::with_capacity(IO_BUFFER, file)).unwrap_or_default().0
+    parse_shaders(BufReader::with_capacity(IO_BUFFER, file), needed).unwrap_or_default().0
 }
 
 #[cfg(test)]
@@ -574,7 +640,7 @@ mod replay_tests {
             ends.push(file.len());
         }
         for end in 0..=file.len() {
-            let (stored, whole) = parse_shaders(&file[..end]).unwrap();
+            let (stored, whole) = parse_shaders(&file[..end], None).unwrap();
             let complete = ends.partition_point(|&size| size <= end);
             assert_eq!(whole, ends[..complete].last().copied().unwrap_or(0) as u64);
             let bodies = &records[..complete.saturating_sub(1)];
@@ -584,9 +650,35 @@ mod replay_tests {
             }
         }
         file[0] ^= 1;
-        let (stored, whole) = parse_shaders(file.as_slice()).unwrap();
+        let (stored, whole) = parse_shaders(file.as_slice(), None).unwrap();
         assert!(stored.is_empty());
         assert_eq!(whole, 0);
+    }
+
+    #[test]
+    fn selected_replay_keeps_only_requested_complete_containers() {
+        assert!(selected_containers(&HashSet::new()).is_empty());
+        let mut file = SHADERS_TAG.to_vec();
+        push(&mut file, b"unused");
+        push(&mut file, b"wanted");
+        let complete = file.len();
+        push(&mut file, b"last");
+        let wanted = blake3::hash(b"wanted").to_hex();
+        let last = blake3::hash(b"last").to_hex();
+        let absent = blake3::hash(b"absent").to_hex();
+        let needed = HashSet::from([&wanted[..16], &last[..16], &absent[..16]]);
+        for end in 0..=file.len() {
+            let (selected, whole) = parse_shaders(&file[..end], Some(&needed)).unwrap();
+            let (_, unfiltered_whole) = parse_shaders(&file[..end], None).unwrap();
+            assert_eq!(whole, unfiltered_whole);
+            assert_eq!(selected.len(), usize::from(end >= complete) + usize::from(end == file.len()));
+            if end >= complete {
+                container(&selected, b"wanted");
+            }
+            if end == file.len() {
+                container(&selected, b"last");
+            }
+        }
     }
 
     #[test]
@@ -607,7 +699,7 @@ mod replay_tests {
         .unwrap();
         assert_eq!(whole, end as u64);
         assert_eq!(seen, [b"".as_slice(), b"middle", b""]);
-        let (stored, whole) = parse_shaders(file.as_slice()).unwrap();
+        let (stored, whole) = parse_shaders(file.as_slice(), None).unwrap();
         assert_eq!(whole, end as u64);
         assert_eq!(stored.len(), 2);
         container(&stored, b"");
@@ -638,32 +730,40 @@ mod replay_tests {
         let previous = file.len();
         let bytes = vec![42; IO_BUFFER + 3];
         push(&mut file, &bytes);
-        let (stored, whole) = parse_shaders(BufReader::with_capacity(31, file.as_slice())).unwrap();
+        let (stored, whole) = parse_shaders(BufReader::with_capacity(31, file.as_slice()), None).unwrap();
         assert_eq!(whole, file.len() as u64);
         assert_eq!(stored.len(), 2);
         container(&stored, b"previous");
         container(&stored, &bytes);
+        let hash = blake3::hash(b"previous").to_hex();
+        let needed = HashSet::from([&hash[..16]]);
         for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::UnexpectedEof] {
             for end in [3, previous + 1, file.len() - 1, file.len()] {
-                let error = parse_shaders(file[..end].chain(Failed(kind))).err().unwrap();
-                assert_eq!(error.kind(), kind);
+                for filter in [None, Some(&needed)] {
+                    let error = parse_shaders(file[..end].chain(Failed(kind)), filter).err().unwrap();
+                    assert_eq!(error.kind(), kind);
+                }
             }
         }
     }
 
     #[test]
     fn parallel_hashes_keep_the_last_buffer_for_each_key_across_batches() {
-        let mut stored = HashMap::new();
-        for _ in 0..2 {
-            let mut batch: Vec<_> = (0..257).map(|i| vec![(i % 128) as u8; 2048]).collect();
-            // Equal bytes have equal hashes. Track allocations to tell which copy won.
-            let last = batch.last().unwrap().as_ptr();
-            index_shader_batch(&mut stored, &mut batch, 257 * 2048, 4);
-            assert!(batch.is_empty());
-            assert_eq!(stored.len(), 128);
-            assert_eq!(container(&stored, &[0; 2048]).as_ptr(), last);
-            for i in 1..128 {
-                container(&stored, &[i; 2048]);
+        let hash = blake3::hash(&[0; 2048]).to_hex();
+        let needed = HashSet::from([&hash[..16]]);
+        for (filter, count) in [(None, 128), (Some(&needed), 1)] {
+            let mut stored = HashMap::new();
+            for _ in 0..2 {
+                let mut batch: Vec<_> = (0..257).map(|i| vec![(i % 128) as u8; 2048]).collect();
+                // Equal bytes have equal hashes. Track allocations to tell which copy won.
+                let last = batch.last().unwrap().as_ptr();
+                index_shader_batch(&mut stored, &mut batch, 257 * 2048, 4, filter);
+                assert!(batch.is_empty());
+                assert_eq!(stored.len(), count);
+                assert_eq!(container(&stored, &[0; 2048]).as_ptr(), last);
+                for i in 1..count {
+                    container(&stored, &[i as u8; 2048]);
+                }
             }
         }
     }
@@ -721,6 +821,35 @@ pub(crate) struct Listed {
     pub(crate) shaders: Shaders,
     /// Validated subobjects in file order. An empty stream is distinct from no stream.
     state: Option<Rc<Stream>>,
+}
+
+#[cfg(test)]
+pub(super) fn replay_record(record: &Record) -> Listed {
+    listed(&record.body(), &mut HashMap::new()).unwrap()
+}
+
+/// Adapted from @frizzynero's Whiskey v0.1.1. A previous draw predicts
+/// alternate state only for the *entire* ordered set of graphics stages.
+/// Collect families before selecting so a late draw can seed an earlier
+/// creation. Borrow the names and return only bounded, distinct PSO keys.
+pub(super) fn sibling_keys(list: &[Listed], drawn: &HashSet<String>, limit: usize) -> HashSet<String> {
+    if limit == 0 || drawn.is_empty() {
+        return HashSet::new();
+    }
+    let families: HashSet<_> = list.iter()
+        .filter(|r| r.shaders.iter().any(|(stage, _)| *stage == "pixel") && drawn.contains(&r.key()))
+        .map(|r| r.shaders.as_slice())
+        .collect();
+    let mut keys = HashSet::new();
+    for record in list {
+        if families.contains(record.shaders.as_slice()) {
+            let key = record.key();
+            if !drawn.contains(&key) && keys.insert(key) && keys.len() == limit {
+                break;
+            }
+        }
+    }
+    keys
 }
 
 /// The reader shares byte-identical streams within one file. A pending
@@ -931,6 +1060,62 @@ mod stream_tests {
     }
 
     #[test]
+    #[ignore = "run alone with LARP_WARP=1 and a private LARP_TEST_COMPUTE_CONTAINER"]
+    fn warp_preparation_keeps_drawn_history_without_opening_hardware() {
+        use crate::shader_cache as cache;
+        assert_eq!(std::env::var("LARP_WARP").as_deref(), Ok("1"));
+        let bytes = std::fs::read(std::env::var_os("LARP_TEST_COMPUTE_CONTAINER").unwrap()).unwrap();
+        let root = std::env::temp_dir().join(format!("larp-warp-history-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut file = TAG.to_vec();
+        push(&mut file, 1, Some(&[]));
+        let list = parse(&file).0;
+        std::fs::write(root.join(FILE), file).unwrap();
+        std::fs::write(root.join(DRAWN_FILE), list[0].key()).unwrap();
+        super::super::use_pipeline_cache(root.clone());
+        cache::use_shader_cache(root.join("shaders"));
+        crate::shader_replace::open().unwrap();
+        let _warp = cache::pipeline_host().unwrap();
+        assert!(!crate::host::hardware_host_attempted());
+        let needed = super::super::drawn_shaders_to_prepare();
+        assert!(needed.contains(&list[0].shaders[0].1));
+        let probed_history = crate::host::hardware_host_attempted();
+        let cold = cache::warm_container(&bytes).unwrap();
+        assert_eq!(cold.dxil, cache::warm_container(&bytes).unwrap().dxil);
+        assert_eq!(cache::stats(), (1, 1));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(!probed_history, "drawn manifest opened hardware");
+        assert!(!crate::host::hardware_host_attempted(), "translation cache opened hardware");
+    }
+
+    #[test]
+    fn sibling_selection_is_bounded_by_distinct_states_of_a_drawn_pixel_family() {
+        let record = |mask: u32, stages: &[(&'static str, &str)]| Listed {
+            shaders: stages.iter().map(|&(stage, hash)| (stage, hash.to_owned())).collect(),
+            state: Some(Stream::new(&subobject(9, &mask.to_le_bytes()))),
+        };
+        let mesh = ("mesh", "0123456789abcdef");
+        let pixel = ("pixel", "fedcba9876543210");
+        let family = [mesh, pixel];
+        let list = [
+            record(1, &family),
+            record(1, &family),
+            record(2, &[mesh, ("pixel", "9999999999999999")]),
+            record(3, &[("vertex", mesh.1), pixel]),
+            record(4, &[pixel, mesh]),
+            record(5, &[mesh]),
+            record(6, &family),
+            record(7, &[mesh]),
+            record(8, &family),
+        ];
+        let drawn = HashSet::from([list[7].key(), list[8].key()]);
+        assert!(sibling_keys(&list, &drawn, 0).is_empty());
+        assert!(sibling_keys(&list, &HashSet::new(), 2).is_empty());
+        assert_eq!(sibling_keys(&list, &drawn, 1), HashSet::from([list[0].key()]));
+        assert_eq!(sibling_keys(&list, &drawn, 32), HashSet::from([list[0].key(), list[6].key()]));
+    }
+
+    #[test]
     fn only_identical_streams_share_live_graphics_across_shaders() {
         let mut file = TAG.to_vec();
         let mut layout = 1u32.to_le_bytes().to_vec();
@@ -1024,7 +1209,7 @@ mod tests {
             let (keys, saved) = index_records(bytes.as_slice(), SHADERS_TAG, |body| {
                 Some(blake3::hash(body).to_hex()[..16].to_owned())
             }).unwrap();
-            let (replay, read) = parse_shaders(bytes.as_slice()).unwrap();
+            let (replay, read) = parse_shaders(bytes.as_slice(), None).unwrap();
             assert_eq!((saved, read), (whole, whole));
             assert_eq!((keys.len(), replay.len()), (count, count));
             for i in 0..count {
@@ -1055,14 +1240,80 @@ mod tests {
     }
 
     #[test]
+    fn malformed_pipeline_hints_cannot_hide_later_drawn_or_quad_keys() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-hints-{}-{nonce}", std::process::id()));
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let mut bytes = format!("{a}\r\n{a}\nshort\n{}\n", a.to_uppercase()).into_bytes();
+        bytes.extend([0xff, b'\n']);
+        bytes.extend(std::iter::repeat_n(b'1', 64 * 1024));
+        bytes.extend_from_slice(format!("{a}\n{a}{b}\n{b}").as_bytes());
+        std::fs::write(&path, &bytes)?;
+        let keys = read_keys(&path);
+        assert_eq!(std::fs::read(&path)?, bytes);
+        std::fs::remove_file(path)?;
+        assert!(keys.contains(b), "a valid final line after invalid UTF-8 was lost");
+        assert_eq!(keys, HashSet::from([a.to_owned(), b.to_owned()]));
+        Ok(())
+    }
+
+    #[test]
+    fn hint_scan_stops_on_a_read_error_without_accepting_the_incomplete_line() {
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read stopped"))
+            }
+        }
+
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        // The error arrives after 32 bytes but before an actual delimiter or EOF.
+        for suffix in [b, &"x".repeat(128)] {
+            let input = format!("{a}\n{suffix}");
+            let reader = BufReader::with_capacity(3, input.as_bytes().chain(Failed));
+            assert_eq!(read_key_lines(reader), HashSet::from([a.to_owned()]));
+        }
+    }
+
+    #[test]
     fn text_keys_append_once_per_line_and_read_as_a_set() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-keys-{}-{nonce}", std::process::id()));
-        append_keys(&path, &["one".to_owned(), "two".to_owned()])?;
-        append_keys(&path, &["one".to_owned()])?;
-        assert_eq!(std::fs::read(&path)?, b"one\ntwo\none\n");
-        assert_eq!(read_keys(&path), HashSet::from(["one".to_owned(), "two".to_owned()]));
+        let one = format!("{:032x}", 1);
+        let two = format!("{:032x}", 2);
+        append_keys(&path, &[one.clone(), two.clone()])?;
+        append_keys(&path, std::slice::from_ref(&one))?;
+        assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
+        assert_eq!(read_keys(&path), HashSet::from([one, two]));
         std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn a_key_appended_after_a_torn_last_line_is_read_back() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-keys-torn-{}-{nonce}", std::process::id()));
+        let whole = "0123456789abcdef0123456789abcdef";
+        let last = "00112233445566778899aabbccddeeff";
+        let next = "fedcba9876543210fedcba9876543210".to_owned();
+        // Cut after the first newline, anywhere in the second key, or just before its newline.
+        for end in 0..=last.len() {
+            let prefix = format!("{whole}\n{}", &last[..end]);
+            std::fs::write(&path, &prefix)?;
+            append_keys(&path, std::slice::from_ref(&next))?;
+            let after = read_keys(&path);
+            let bytes = std::fs::read(&path)?;
+            std::fs::remove_file(&path)?;
+            assert!(after.contains(whole));
+            assert!(after.contains(&next), "new key lost after {end} bytes of the last key");
+            if end == last.len() {
+                assert!(after.contains(last));
+            }
+            let separator = if end == 0 { "" } else { "\n" };
+            assert_eq!(bytes, format!("{prefix}{separator}{next}\n").as_bytes());
+        }
+        Ok(())
     }
 
     #[cfg(windows)]

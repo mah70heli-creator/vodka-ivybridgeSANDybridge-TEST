@@ -8,11 +8,24 @@ export class ShaderStats {
   pipelines: number | null = null
   skipped: number | null = null
   compatibility = false
+  compileLimit: { reason: 'commit' | 'ram', workers: number } | null = null
 
   ingest(text: string): boolean {
+    // This is the cap for new work, independent of progress and the size of the worker pool.
+    if (text === 'COMPILE_LIMIT none 0') {
+      this.compileLimit = null
+      return true
+    }
+    const limit = text.match(/^COMPILE_LIMIT (commit|ram) ([12])$/)
+    if (limit) {
+      this.compileLimit = { reason: limit[1] === 'commit' ? 'commit' : 'ram', workers: Number(limit[2]) }
+      return true
+    }
+
     const prepared = text.match(/^\s*prepared\s+(\d+)\/(\d+) shaders \((\d+) cached, (\d+) newly translated, (\d+) pipelines, (\d+) skipped\)/i)
     if (prepared) {
       const [ok, total, cached, translated, pipelines, skipped] = prepared.slice(1).map(Number)
+      this.compileLimit = null
       this.compatibility = false
       this.done = ok + skipped
       this.total = total

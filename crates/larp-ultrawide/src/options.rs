@@ -339,6 +339,23 @@ mod tests {
     }
 
     #[test]
+    fn native_ini_uses_host_pools_only_when_both_targets_fit() {
+        for (size, mode, hosted) in [
+            ("res_x=2560\nres_y=1440", "full", true),
+            ("res_x=2562\nres_y=1440", "full", false),
+            ("res_x=3440\nres_y=1440", "full", false),
+            ("", "full", false),
+            ("res_x=3840\nres_y=960\nhud_scale=0.8", "full", false),
+            ("res_x=2560\nres_y=1440", "game", false),
+            ("res_x=3440\nres_y=1440", "off", true),
+        ] {
+            let ini = format!("{size}\ndisable_upscaling={mode}\n");
+            let o = crate::resolve_options(None, || parse(&ini));
+            assert_eq!(o.hosted, hosted, "{ini}");
+        }
+    }
+
+    #[test]
     fn values_are_read_checked_and_unknown_keys_ignored() {
         let o = parse("res_x = 3440 // wide\nres_y=1440\nborderless_fullscreen = true\nfov_scale = 1.2\npatch_mode = EXE\nsmart_scaling = true\n");
         assert_eq!(o.res, Some((3440, 1440)));

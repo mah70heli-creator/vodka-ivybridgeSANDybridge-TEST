@@ -9,6 +9,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(feature = "diagnostics")]
+pub mod waits;
+
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
     guid(
         0x0a753dcf,
@@ -307,11 +310,21 @@ impl Fence {
             drop(waiters);
         }
         settle();
+        #[cfg(feature = "diagnostics")]
+        let mut timer = waits::NullEvent::new();
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        let _waiters = self
+        let waiters = self
             .changed
-            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+            .wait_while(waiters, |_| {
+                let pending = self.value.load(Ordering::Acquire) < value;
+                #[cfg(feature = "diagnostics")]
+                timer.observe(pending);
+                pending
+            })
             .unwrap_or_else(|e| e.into_inner());
+        drop(waiters);
+        #[cfg(feature = "diagnostics")]
+        timer.finish();
         S_OK
     }
 }
@@ -601,6 +614,8 @@ mod tests {
     #[test]
     fn null_event_returns_immediately_when_value_already_reached() {
         let f = TestFence::new(5);
+        // The normal fast path exits before settlement and Condvar timing.
+        assert_eq!(fence(f.ptr()).wait_null_event_with(5, || panic!("settled a fast hit")), S_OK);
         assert_eq!(set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()), S_OK);
         assert_eq!(set_event_on_completion(f.ptr(), 3, std::ptr::null_mut()), S_OK);
     }

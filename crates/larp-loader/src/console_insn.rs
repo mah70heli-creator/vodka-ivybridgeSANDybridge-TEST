@@ -510,15 +510,6 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
-    if crate::ud2_traps::has_traps()
-        && room >= 2
-        && bytes[0] == 0x0F
-        && bytes[1] == 0x0B
-        // SAFETY: `ctx` is a valid VEH exception context.
-        && unsafe { crate::ud2_traps::emulate(ctx) }
-    {
-        return -1;
-    }
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
@@ -735,8 +726,8 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 }
 
 /// The end of the writable region that holds `at`, or None if `at` may not
-/// be written. Writable: committed, read-write or execute-read-write (a
-/// caching modifier aside; a guard page is not). Asks Windows only when the
+/// be written. Writable includes committed copy-on-write views. Ignore
+/// caching modifiers but never a guard page. Asks Windows only when the
 /// thread remembers no such region.
 #[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
@@ -751,7 +742,8 @@ fn writable_end(at: u64) -> Option<u64> {
     }
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
-    if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
+    if info.State != MEM_COMMIT
+        || !matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)
     {
         return None;
     }
@@ -1205,6 +1197,51 @@ pub(crate) unsafe fn patch_clzero_loops(
 #[cfg(all(test, windows))]
 mod clzero_patch_tests {
     use super::*;
+
+    #[test]
+    fn clzero_writes_private_copy_without_zeroing_the_shared_view() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_COPY, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+        };
+
+        // SAFETY: one anonymous page, with a shared view and a private copy.
+        // Initialize the backing before the first access to the private view.
+        let (shared, copy) = unsafe {
+            let handle = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, 4096, std::ptr::null(),
+            );
+            assert!(!handle.is_null());
+            let shared = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, 4096);
+            assert!(!shared.Value.is_null());
+            shared.Value.cast::<u8>().write_bytes(0xa5, 128);
+            let copy = MapViewOfFile(handle, FILE_MAP_COPY, 0, 0, 4096);
+            CloseHandle(handle);
+            assert!(!copy.Value.is_null());
+            (shared, copy)
+        };
+        #[repr(align(64))]
+        struct CodeBytes([u8; 64]);
+        let mut code = CodeBytes([0xcc; 64]);
+        code.0[..3].copy_from_slice(&[0x0f, 0x01, 0xfc]);
+        // SAFETY: the context is plain data. Both views and the entire
+        // instruction window remain live until after the emulated write.
+        let (result, private, original) = unsafe {
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rip = code.0.as_ptr() as u64;
+            ctx.Rax = copy.Value as u64 + 17;
+            let result = emulate(&mut ctx);
+            let private = copy.Value.cast::<[u8; 128]>().read();
+            let original = shared.Value.cast::<[u8; 128]>().read();
+            UnmapViewOfFile(copy);
+            UnmapViewOfFile(shared);
+            (result, private, original)
+        };
+        assert_eq!(result, -1);
+        assert_eq!(private[..64], [0; 64]);
+        assert_eq!(private[64..], [0xa5; 64]);
+        assert_eq!(original, [0xa5; 128]);
+    }
 
     #[test]
     fn zero_loop_thunks_decode_cleanly_for_all_limit_regs() {

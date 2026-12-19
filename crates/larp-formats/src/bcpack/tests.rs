@@ -2,6 +2,197 @@ use std::collections::VecDeque;
 
 use super::*;
 
+// Synthetic streams and GDK BCPackDecompress results from @wish131400
+// (larpcity/larp#1855), via @SergeAx in skuza-oss/vodka#470, GPL-3.0-or-later.
+// https://github.com/SergeAx/vodka/blob/f099b08011fc508d6c58969e36fb8616b28046ce/crates/larp-formats/src/bcpack.rs#L50-L62
+fn check_gdk_block(bc: u8, packed: &[u8; 72], expected: [u8; 8]) {
+    let fast = crate::bcpack::Tables::parse_with(BUILTIN, false).unwrap();
+    let mut out = [0x71; 8];
+    for cut in 0..packed.len() {
+        assert!(crate::bcpack::decode(bc, &packed[..cut], &mut out, &fast).is_err());
+        assert_eq!(out, [0x71; 8]);
+    }
+    crate::bcpack::decode(bc, packed, &mut out, &fast).unwrap();
+    assert_eq!(out, expected);
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    let mut scalar = [0x11; 8];
+    let mut dispatched = [0xee; 8];
+    let scalar = decode_impl(bc, packed, &mut scalar, &t, false).map(|()| scalar);
+    let dispatched = decode(bc, packed, &mut dispatched, &t).map(|()| dispatched);
+    assert_eq!((scalar, dispatched), (Ok(expected), Ok(expected)), "BC{bc}");
+    for simd in [false, true] {
+        for cut in 0..packed.len() {
+            let mut dst = [0x71; 8];
+            assert!(decode_impl(bc, &packed[..cut], &mut dst, &t, simd).is_err());
+            assert_eq!(dst, [0x71; 8]);
+        }
+        let mut padded = packed.to_vec();
+        padded.extend([0xff; 12]);
+        let mut dst = [0x71; 8];
+        decode_impl(bc, &padded, &mut dst, &t, simd).unwrap();
+        assert_eq!(dst, expected);
+    }
+}
+
+#[test]
+fn final_symbols_drain_declared_payload_before_retiring() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    // The first eight lanes reach state 256 at their last symbol. Each
+    // additional declared zero shifts that state by eight. Unlike synthetic
+    // interleaving, this fixture does not ask the decoder which byte is next.
+    let stream = |declared: u8, zeros: usize| {
+        let mut src = Vec::new();
+        for b in [0x1f, 3 + declared, 1, 0, 0xff, 0xfe] {
+            src.extend([b; 8]);
+        }
+        src.resize(src.len() + 8 * zeros, 0);
+        for b in [0x1f, 3, 1, 0, 0xff, 0xfe] {
+            src.extend([b; 4]);
+        }
+        src
+    };
+    for simd in [false, true] {
+        for zeros in 0..=2 {
+            let src = stream(zeros, usize::from(zeros));
+            let mut dst = [0x71; 8];
+            decode_impl(1, &src, &mut dst, &t, simd).unwrap();
+            assert_eq!(dst, [0x99, 0xce, 0x95, 0xad, 0x89, 0x11, 0xd9, 0x3f]);
+        }
+        let mut illegal = stream(1, 1);
+        illegal[48] = 1; // 65,537 instead of 65,536.
+        for src in [stream(2, 1), stream(3, 3), illegal] {
+            let mut dst = [0x71; 8];
+            assert!(decode_impl(1, &src, &mut dst, &t, simd).is_err());
+            assert_eq!(dst, [0x71; 8]);
+        }
+    }
+}
+
+#[test]
+fn split_refills_allow_the_other_lanes_to_read_their_headers() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    let payload = [1, 0, 0xff, 0xfe];
+    // Fixed byte order checked against the clocked fast-bcpack 0.2.0
+    // reference. The four later lanes receive their headers while the
+    // first eight drain a short refill, before the next length byte.
+    for cut in 1..=3 {
+        let mut src = Vec::new();
+        let mut emit = |bytes: &[u8], lanes| {
+            for &byte in bytes {
+                src.extend(std::iter::repeat_n(byte, lanes));
+            }
+        };
+        emit(&[0x0f, cut - 1], 8);
+        emit(&payload[..usize::from(cut)], 8);
+        emit(&[0x1f], 4);
+        emit(&[0x1f, 3 - cut], 8);
+        emit(&payload[usize::from(cut)..], 8);
+        emit(&[3, 1, 0, 0xff, 0xfe], 4);
+        for simd in [false, true] {
+            let mut dst = [0x71; 8];
+            decode_impl(1, &src, &mut dst, &t, simd).unwrap();
+            assert_eq!(dst, [0x99, 0xce, 0x95, 0xad, 0x89, 0x11, 0xd9, 0x3f]);
+        }
+    }
+}
+
+#[test]
+fn sixteen_lanes_drain_after_a_pending_second_symbol() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    let (_, widths, per) = bc_params(7);
+    // Exercise the lane scheduler independently of BC7 control decoding.
+    // The first group has its second symbol pending while the other group
+    // still needs its first. Both have two declared zero bytes to drain.
+    let mut src = Vec::new();
+    for b in [
+        0x1f, 3, 1, 0, 0xff, 0xfe, 0x1f, 0x1f, 5, 1, 0, 0xff, 0xfe, 3, 1, 0, 0xff, 0xfe, 0, 0,
+        0x1f, 5, 1, 0, 0xff, 0xfe, 0, 0,
+    ] {
+        src.extend([b; 8]);
+    }
+    let expected: Vec<_> = widths
+        .iter()
+        .flat_map(|&w| [((2u16 << w) - 2) as u8; 2])
+        .collect();
+    let check = |data: &[u8], valid| {
+        let mut bytes = data.iter().copied();
+        let mut scalar = vec![0; expected.len()];
+        let mut dispatched = scalar.clone();
+        assert_eq!(
+            lanes(&t, widths, per, 1, |_| bytes.next(), &mut scalar).is_ok(),
+            valid
+        );
+        assert_eq!(
+            lanes_decode(&t, widths, per, 1, data, &mut dispatched).is_ok(),
+            valid
+        );
+        if valid {
+            assert_eq!(scalar, expected);
+            assert_eq!(dispatched, expected);
+        }
+    };
+    check(&src, true);
+    check(&src[..src.len() - 1], false);
+    for i in (144..160).chain(208..224) {
+        src[i] = 1;
+        check(&src, false);
+        src[i] = 0;
+    }
+}
+
+#[test]
+fn short_reset_refill_drains_before_the_next_block() {
+    let t = Tables::parse_with(BUILTIN, false).unwrap();
+    // Keep one of the two legal trailing zeroes in the first eight
+    // fragments. Their reset must not steal the remaining four headers.
+    let mut src = Vec::new();
+    for b in [0x1f, 4, 1, 0, 0xff, 0xfe, 0] {
+        src.extend([b; 8]);
+    }
+    src.extend([0x1f; 4]);
+    for b in [0x1f, 3, 1, 0, 0xff, 0xfe] {
+        src.extend([b; 8]);
+    }
+    for b in [3, 1, 0, 0xff, 0xfe, 0x1f, 3, 1, 0, 0xff, 0xfe] {
+        src.extend([b; 4]);
+    }
+    for simd in [false, true] {
+        let mut dst = [0x71; 16];
+        decode_impl(1, &src, &mut dst, &t, simd).unwrap();
+        assert_eq!(
+            dst,
+            [
+                0x99, 0xce, 0x95, 0xad, 0x89, 0x11, 0xd9, 0x3f, 0x9b, 0xf7, 0x77, 0xd6, 0x8d, 0x51,
+                0x89, 0x7f,
+            ]
+        );
+    }
+}
+
+#[test]
+fn bc1_matches_gdk_single_block() {
+    let packed = [
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+        0x03, 0x01, 0x01, 0x20, 0x40, 0x20, 0x20, 0x40, 0x20, 0x01, 0x01, 0x04, 0x10, 0x04, 0x04,
+        0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x05, 0x11, 0x05,
+        0x05, 0x11, 0x05, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x02,
+    ];
+    check_gdk_block(1, &packed, [0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]);
+}
+
+#[test]
+fn bc4_matches_gdk_single_block() {
+    let packed = [
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+        0x03, 0x01, 0x01, 0x01, 0x01, 0x40, 0x40, 0x40, 0x40, 0x01, 0x01, 0x01, 0x01, 0x10, 0x10,
+        0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x02, 0x11,
+        0x11, 0x11, 0x11, 0x10, 0x10, 0x10, 0x10, 0x03, 0x03, 0x03, 0x03, 0x40, 0x40, 0x40, 0x40,
+        0x10, 0x10, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11,
+    ];
+    check_gdk_block(4, &packed, [0x80, 0x80, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24]);
+}
+
 /// The BC7 dictionary as the console's decoder reads it: the word after
 /// the widths is pixel 0's index (the widths again in all entries but the
 /// first), so set 1 holds only the spilled 32nd word. The old reading
@@ -112,7 +303,12 @@ fn encode_fragment(
     assert!(!syms.is_empty());
     let (f_last, _) = sym_freq_slot(t, model, *syms.last().unwrap());
     assert!(f_last >= 1);
-    let mut x = f_last << 8;
+    // Start with a legal terminal state. Only the last symbol's zero
+    // renormalization bytes may be omitted from the payload.
+    let mut x = LOW;
+    while u64::from(x) >= u64::from(f_last) << 16 {
+        x >>= 8;
+    }
     let mut rev = Vec::with_capacity(syms.len() + 4);
     for &sym in syms.iter().rev() {
         let (f, slot_base) = sym_freq_slot(t, model, sym);
@@ -173,6 +369,7 @@ fn interleave_lanes(
         &mut check,
     )
     .expect("synthetic stream must schedule cleanly");
+    assert!(lane_bytes.iter().all(VecDeque::is_empty));
     if let Some(expected) = expected {
         assert_eq!(check, expected);
     }
@@ -243,19 +440,16 @@ fn build_stream(
         }
     }
 
-    // Encode each lane into fragments (with 1 trailing pad symbol so lanes that
-    // finish early wait quietly instead of requesting bytes past EOF).
+    // Encode exactly the symbols the destination requests.
     let total_syms = blocks * per;
     let mut lane_bytes = Vec::with_capacity(n_lanes);
     for j in 0..n_lanes {
-        let mut syms = Vec::with_capacity(total_syms + 1);
+        let mut syms = Vec::with_capacity(total_syms);
         for blk in 0..blocks {
             for p in 0..per {
                 syms.push(expected_records[blk * stride + j * per + p]);
             }
         }
-        syms.push(0);
-
         let mut stream = Vec::new();
         if realistic {
             let max_s = syms.iter().copied().max().unwrap_or(0);
@@ -357,6 +551,7 @@ fn verify_all_backends_lanes(
 #[test]
 fn simd_matches_scalar_all_bc_formats() {
     let t = Tables::builtin().unwrap();
+    let fast = crate::bcpack::Tables::builtin().unwrap();
     for &bc in &[1u8, 3, 4, 5, 6, 7] {
         let (block_sz, widths, per) = bc_params(bc);
         for &blocks in &[1usize, 2, 3, 7, 15, 16, 17, 64, 255, 256, 257, 1024] {
@@ -382,7 +577,12 @@ fn simd_matches_scalar_all_bc_formats() {
                     dst_simd, dst_ref,
                     "BC{bc} blocks={blocks} full decode mismatch"
                 );
-                assert_eq!(expected.len(), blocks * widths.len() * per);
+                let mut actual = vec![0xa5; dst_ref.len()];
+                crate::bcpack::decode(bc, &src, &mut actual, &fast).unwrap();
+                assert_eq!(actual, dst_ref, "BC{bc} blocks={blocks} fast vs scalar");
+                let mut replay = vec![0; expected.len()];
+                lanes_decode(&t, widths, per, blocks, &src, &mut replay).unwrap();
+                assert_eq!(replay, expected);
             }
         }
         let (src, _) = build_stream(&t, bc, 2048, 0xCAFE_BABE + u64::from(bc), 4096, true);
@@ -392,6 +592,9 @@ fn simd_matches_scalar_all_bc_formats() {
         decode_impl(bc, &src, &mut dst_ref, &t, false).unwrap();
         decode(bc, &src, &mut dst_simd, &t).unwrap();
         assert_eq!(dst_simd, dst_ref, "BC{bc} realistic full decode mismatch");
+        let mut actual = vec![0xa5; dst_ref.len()];
+        crate::bcpack::decode(bc, &src, &mut actual, &fast).unwrap();
+        assert_eq!(actual, dst_ref, "BC{bc} realistic fast vs scalar");
     }
 }
 
@@ -417,8 +620,10 @@ fn simd_matches_scalar_tail_and_truncation() {
             );
         }
 
-        // Every truncated prefix 0..src.len() must agree on Ok/Err and bytes.
+        // Every truncated prefix must fail, even when both backends agree.
+        let mut replay = vec![0; blocks * widths.len() * per];
         for cut in 0..src.len() {
+            assert!(lanes_decode(&t, widths, per, blocks, &src[..cut], &mut replay).is_err());
             verify_all_backends_lanes(
                 &t,
                 widths,
@@ -446,10 +651,9 @@ fn simd_matches_scalar_renorm_and_fragment_edge_cases() {
         for j in 0..n_lanes {
             let shape = (11 + (j % 5)) as u8;
             let max_sym = 1usize << (widths[j] + 1);
-            let mut syms: Vec<u8> = (0..total)
+            let syms: Vec<u8> = (0..total)
                 .map(|k| ((k * 7 + j * 13) % max_sym) as u8)
                 .collect();
-            syms.push(0);
             let mut stream = Vec::new();
             let mut off = 0;
             let mut step = 1usize;
@@ -534,13 +738,40 @@ fn simd_matches_scalar_renorm_and_fragment_edge_cases() {
     // 3. Long fragment (> 256 payload bytes) with reset=false carried into a second fragment.
     {
         let (_, widths, per) = bc_params(7);
-        let blocks = 400;
-        let (src, _) = build_stream(&t, 7, blocks, 0x4242, 400, false);
-        let mut mutated = src.clone();
-        for b in mutated.iter_mut().take(16) {
-            *b &= !0x10;
+        let blocks = 512;
+        let mut queued = Vec::new();
+        let mut expected = vec![0; blocks * widths.len() * per];
+        for (j, &width) in widths.iter().enumerate() {
+            let syms: Vec<_> = (0..blocks * per)
+                .map(|i| ((i + j) % (1 << (width + 1))) as u8)
+                .collect();
+            for (rec, pair) in expected
+                .chunks_exact_mut(widths.len() * per)
+                .zip(syms.chunks_exact(per))
+            {
+                rec[j * per..(j + 1) * per].copy_from_slice(pair);
+            }
+            // Split the encoded bytes of one valid fragment, leaving
+            // the first header unflushed and the symbol stream intact.
+            let f = encode_fragment(&t, width, 0, 7, true, &syms);
+            assert_ne!(f[0] & 0x20, 0);
+            let (first, tail) = f[3..].split_at(257);
+            let mut bytes = vec![0x27, 0, 0];
+            bytes.extend_from_slice(first);
+            if tail.len() > 256 {
+                bytes.push(0x37);
+                bytes.extend_from_slice(&((tail.len() - 257) as u16).to_le_bytes());
+            } else {
+                bytes.extend([0x17, (tail.len() - 1) as u8]);
+            }
+            bytes.extend_from_slice(tail);
+            queued.push(bytes.into());
         }
-        verify_all_backends_lanes(&t, widths, per, blocks, &mutated, "BC7 long+no-reset");
+        let src = interleave_lanes(&t, widths, per, blocks, queued, Some(&expected));
+        let mut records = vec![0; expected.len()];
+        lanes_decode(&t, widths, per, blocks, &src, &mut records).unwrap();
+        assert_eq!(records, expected);
+        verify_all_backends_lanes(&t, widths, per, blocks, &src, "BC7 long+no-reset");
     }
 
     // 4. Custom synthetic Tables with freq[m][0] == 1 and freq[m][b] == 1.
@@ -922,13 +1153,11 @@ fn encode_records(t: &Tables, bc: u8, records: &[u8]) -> Vec<u8> {
         .iter()
         .enumerate()
         .map(|(j, &width)| {
-            let mut syms: Vec<u8> = records
+            let syms: Vec<u8> = records
                 .chunks_exact(stride)
                 .flat_map(|r| &r[j * per..(j + 1) * per])
                 .copied()
                 .collect();
-            // A pad symbol: a lane that is done waits instead of asking for more.
-            syms.push(0);
             let shape = (0..16)
                 .find(|&s| t.freq[usize::from(width) * 16 + usize::from(s)][0] > 1)
                 .unwrap();

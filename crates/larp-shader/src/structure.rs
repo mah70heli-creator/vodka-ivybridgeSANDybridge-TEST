@@ -742,10 +742,7 @@ thread_local! {
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    crate::with_translation_setting(&LIVE_QUADS, false, f)
 }
 
 /// Builds the per-lane form of `program`.
@@ -1866,5 +1863,30 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+// Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::{LIVE_QUADS, without_live_quads};
+    use std::panic::{catch_unwind, panic_any};
+
+    #[test]
+    fn live_quads_return_only_after_the_outer_scope_exits() {
+        let fail_translation = || {
+            let failed =
+                catch_unwind(|| without_live_quads(|| panic_any(LIVE_QUADS.get()))).unwrap_err();
+            assert_eq!(failed.downcast_ref(), Some(&false));
+        };
+        assert!(LIVE_QUADS.get());
+        without_live_quads(|| {
+            fail_translation();
+            assert!(!LIVE_QUADS.get());
+        });
+        assert!(LIVE_QUADS.get());
+
+        fail_translation();
+        assert!(LIVE_QUADS.get());
     }
 }

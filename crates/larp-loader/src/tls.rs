@@ -189,6 +189,7 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
     }
     bail!("no free page near the image")
 }
+
 /// A heap-leaked executable code slab allocated within `rel32` reach of a
 /// mapped image. Starts read-write so callers can populate trampolines and
 /// transitions to `PAGE_EXECUTE_READ` via [`CodeSlab::seal`].

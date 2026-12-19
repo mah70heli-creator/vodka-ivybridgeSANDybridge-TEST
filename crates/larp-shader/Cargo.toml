@@ -22,6 +22,9 @@ windows = { workspace = true, optional = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+[build-dependencies]
+blake3.workspace = true
+
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]

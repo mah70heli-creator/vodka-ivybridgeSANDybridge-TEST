@@ -1,0 +1,74 @@
+[
+  {
+    "id": "SELF",
+    "scope": "pair",
+    "mutation": "same, alias or copied QPC provenance",
+    "reason": "SELF",
+    "verdict": "INVALID",
+    "exitCode": 2,
+    "headlineDeltas": 0
+  },
+  {
+    "id": "TELEMETRY",
+    "scope": "both",
+    "mutation": "remove exact counter, checkpoint, settings or log",
+    "reason": "TELEMETRY",
+    "verdict": "INVALID",
+    "exitCode": 2,
+    "headlineDeltas": 0
+  },
+  {
+    "id": "ASYMMETRIC",
+    "scope": "both",
+    "mutation": "one-sided render loss or settings drift",
+    "reason": "ASYMMETRIC",
+    "verdict": "INVALID",
+    "exitCode": 2,
+    "headlineDeltas": 0
+  },
+  {
+    "id": "PARTIAL",
+    "scope": "both",
+    "mutation": "last flight loses finish despite positive summary",
+    "reason": "PARTIAL",
+    "verdict": "INVALID",
+    "exitCode": 2,
+    "headlineDeltas": 0
+  },
+  {
+    "id": "HITCH",
+    "scope": "fast-drive",
+    "mutation": "18 to 193 hitches at equal mean FPS",
+    "reason": "h50",
+    "verdict": "REGRESSION",
+    "exitCode": 1,
+    "headlineDeltas": 3
+  },
+  {
+    "id": "VISUAL",
+    "scope": "review",
+    "mutation": "missing detached approval",
+    "reason": "VISUAL",
+    "verdict": "REVIEW REQUIRED",
+    "exitCode": 3,
+    "headlineDeltas": 1
+  },
+  {
+    "id": "REBUILD",
+    "scope": "release",
+    "mutation": "replace executable, ZIP or nested sidecar",
+    "reason": "REBUILD",
+    "verdict": "INVALID",
+    "exitCode": 2,
+    "headlineDeltas": 0
+  },
+  {
+    "id": "RESTART",
+    "scope": "release",
+    "mutation": "reused or unproven warm restart",
+    "reason": "RESTART",
+    "verdict": "INVALID",
+    "exitCode": 2,
+    "headlineDeltas": 0
+  }
+]

@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(u16::from_le_bytes([f[1], f[2]]), 0b11_1110_0000);
         assert_eq!(
             u32::from_le_bytes(f[3..7].try_into().unwrap()),
-            (5..10).map(|z| 2u32 << (3 * z)).sum()
+            (5..10).map(|z| 2u32 << (3 * z)).sum::<u32>()
         );
         // Per zone, as the title's multi-position effects send it.
         let m = encode(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]));

@@ -16,6 +16,40 @@ pub(super) enum Plan {
     Spans(Vec<CopySpan>),
 }
 
+/// The destination bytes of the copies in one open list: (buffer, from, to),
+/// sorted, with ranges that touch joined.
+#[derive(Default)]
+pub(super) struct Written(Vec<(usize, u64, u64)>);
+
+impl Written {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Whether one of `n` uploads writes a byte written already.
+    pub(super) fn meets(&self, n: usize, upload: impl Fn(usize) -> Upload) -> bool {
+        !self.0.is_empty()
+            && (0..n).map(upload).any(|c| {
+                // The first range that ends past the upload's start.
+                let next = self.0.partition_point(|&(to, _, end)| (to, end) <= (c.to, c.at));
+                c.len != 0
+                    && self.0.get(next).is_some_and(|&(to, from, _)| to == c.to && from < c.at.saturating_add(c.len))
+            })
+    }
+
+    pub(super) fn add(&mut self, n: usize, upload: impl Fn(usize) -> Upload) {
+        self.0.extend((0..n).map(upload).filter(|c| c.len != 0).map(|c| (c.to, c.at, c.at.saturating_add(c.len))));
+        self.0.sort_unstable();
+        self.0.dedup_by(|next, last| {
+            let joined = next.0 == last.0 && next.1 <= last.2;
+            if joined {
+                last.2 = last.2.max(next.2);
+            }
+            joined
+        });
+    }
+}
+
 /// The common case is grouped by destination, with increasing offsets.
 fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
     let mut previous = None;

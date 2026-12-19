@@ -1,0 +1,287 @@
+[
+  {
+    "name": "8 GiB manual 3600 MiB matches native Auto at a 7200 MiB budget",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"streamBudget":3600}, "settings": {},
+    "observed": 7200, "estimate": 5650, "wineEstimate": 6010, "budget": 7200, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "10 GiB physical keeps the Series S pool even under a 7200 MiB card cap",
+    "gpu": "NVIDIA GeForce RTX 3080", "arch": "ampere", "gb": 10,
+    "launch": {"cardBudget":7200,"streamBudget":3977}, "settings": {},
+    "estimate": 5650, "wineEstimate": 6123, "budget": 7200, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Radeon 8 GiB uses half the available budget on both platforms",
+    "gpu": "AMD Radeon RX 6600", "arch": "rdna2", "gb": 8,
+    "launch": {"streamBudget":3400}, "settings": {},
+    "observed": 6800, "estimate": 5910, "wineEstimate": 5910, "budget": 6800, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Series S 1080p Quality, INT8 RR and DLSS FG",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"resolution":"1920x1080","dlssInt8":"m-int8"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"quality","ray_reconstruction":"on","frame_generator":"dlss","frame_generation":"2x"},
+    "observed": 6900, "estimate": 6220, "budget": 6900, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Series S 1440p Performance, INT8 RR and DLSS FG",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"resolution":"2560x1440","dlssInt8":"m-int8"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"performance","ray_reconstruction":"on","frame_generator":"dlss","frame_generation":"2x"},
+    "observed": 6900, "estimate": 6535, "budget": 6900, "verdict": "tight",
+    "flagged": ["resolution","ray_reconstruction","frame_generation","texture_detail"], "trim": []
+  },
+  {
+    "name": "Series X 1440p Quality, RR and DLSS FG",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console":"series-x","resolution":"2560x1440"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"quality","ray_reconstruction":"on","frame_generator":"dlss","frame_generation":"2x"},
+    "observed": 6900, "estimate": 7201, "budget": 6900, "verdict": "over",
+    "flagged": ["console","resolution","upscaler_mode","ray_reconstruction","frame_generation","texture_detail"], "trim": ["ray_reconstruction"]
+  },
+  {
+    "name": "RTX 3070 reporting 8017 MiB, Series X 1440p Quality, RR and DLSS FG",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 7.8291015625,
+    "launch": {"console":"series-x","resolution":"2560x1440"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"quality","ray_reconstruction":"on","frame_generator":"dlss","frame_generation":"2x"},
+    "estimate": 7201, "budget": 7055, "verdict": "tight",
+    "flagged": ["console","resolution","upscaler_mode","ray_reconstruction","frame_generation","texture_detail"], "trim": []
+  },
+  {
+    "name": "Pro detail 1440p Quality, RR and DLSS FG",
+    "gpu": "NVIDIA GeForce RTX 4070", "arch": "ada", "gb": 12,
+    "launch": {"console":"series-x","resolution":"2560x1440"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"quality","ray_reconstruction":"on","frame_generator":"dlss","frame_generation":"2x","bvh_quality":"ultra","vehicle_max_texture_quality":"ultra"},
+    "estimate": 9581, "budget": 10814, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Series X 1440p FSR Quality and FSR FG",
+    "gpu": "AMD Radeon RX 6700 XT", "arch": "rdna2", "gb": 12,
+    "launch": {"console":"series-x","resolution":"2560x1440"},
+    "settings": {"upscaler":"fsr","upscaler_mode":"quality","frame_generator":"fsr","frame_generation":"2x"},
+    "estimate": 8083, "budget": 10814, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Title ratio, negative deltas and memory overrides",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"resolution":"1280x720","streamBudget":1200,"keptMipsMb":180},
+    "settings": {"upscaler":"off","scaling_mode":"3/4","texture_detail":"1 level down"},
+    "estimate": 4673, "wineEstimate": 4812, "budget": 7209, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "XeSS Native on a capped pool",
+    "gpu": "AMD Radeon RX 6700 XT", "arch": "rdna2", "gb": 12,
+    "launch": {"console":"series-x","resolution":"2560x1440","cardBudget":6660},
+    "settings": {"upscaler":"xess","upscaler_mode":"native","frame_generator":"xess","frame_generation":"2x"},
+    "observed": 11000, "estimate": 7656, "budget": 6660, "verdict": "over",
+    "flagged": ["console","resolution","upscaler_mode","frame_generation","texture_detail"], "trim": ["texture_detail","texture_detail","frame_generation","upscaler_mode"]
+  },
+  {
+    "name": "Over threshold exclusive below 150 MiB",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"cardBudget":5501},
+    "settings": {},
+    "estimate": 5650, "budget": 5501, "verdict": "tight",
+    "flagged": ["texture_detail"], "trim": []
+  },
+  {
+    "name": "Over threshold includes 150 MiB",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"cardBudget":5500},
+    "settings": {},
+    "estimate": 5650, "budget": 5500, "verdict": "over",
+    "flagged": ["texture_detail"], "trim": ["texture_detail"]
+  },
+  {
+    "name": "Exact streaming margin",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"cardBudget":6034},
+    "settings": {},
+    "estimate": 5650, "budget": 6034, "verdict": "tight",
+    "flagged": ["texture_detail"], "trim": []
+  },
+  {
+    "name": "One MiB more than streaming margin",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"cardBudget":6035},
+    "settings": {},
+    "estimate": 5650, "budget": 6035, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Large pool and overrides",
+    "gpu": "GeForce RTX 4090", "arch": "ada", "gb": 24,
+    "launch": {"console":"series-x","resolution":"2560x1440","streamBudget":7071,"keptMipsMb":600},
+    "settings": {"texture_detail":"2 levels down"},
+    "estimate": 7135, "wineEstimate": 8084, "budget": 22976, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 3070 8 GB Series S 1080p DLSS Quality with RR and FG off",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console":"series-s","resolution":"1920x1080"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"quality","ray_reconstruction":"off","frame_generation":"off"},
+    "estimate": 5650, "budget": 7209, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Ampere preset M compute warning with memory to spare",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"dlssPreset":"M"},
+    "settings": {"upscaler_mode":"performance"},
+    "estimate": 5545, "budget": 7209, "verdict": "tight",
+    "flagged": ["dlssPreset"], "trim": ["dlssPreset"]
+  },
+  {
+    "name": "FSR ignores DLSS preset and RR",
+    "gpu": "NVIDIA GeForce RTX 2070", "arch": "turing", "gb": 8,
+    "launch": {"dlssPreset":"L"},
+    "settings": {"upscaler":"fsr","ray_reconstruction":"on"},
+    "estimate": 5650, "budget": 7209, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 3070 8 GB Series S 1080p DLSS Quality with RR, FG 2x, Frame Warp and preset M",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console":"series-s","resolution":"1920x1080","dlssPreset":"M"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"quality","ray_reconstruction":"on","frame_generation":"2x","frame_warp":"on","frame_rate":"60"},
+    "estimate": 6340, "budget": 7209, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 3070 8 GB Series X 1440p DLSS Performance",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console":"series-x","resolution":"2560x1440"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"performance"},
+    "estimate": 6269, "budget": 7209, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 5080 16 GB Series X 1440p DLSS Quality with RR and FG 2x",
+    "gpu": "NVIDIA GeForce RTX 5080", "arch": "blackwell", "gb": 16,
+    "launch": {"console":"series-x","resolution":"2560x1440"},
+    "settings": {"upscaler":"dlss","upscaler_mode":"quality","ray_reconstruction":"on","frame_generation":"2x"},
+    "estimate": 8481, "budget": 14784, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 3070 unknown VRAM with preset M stays quiet",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 0,
+    "launch": {"dlssPreset":"M"},
+    "settings": {},
+    "estimate": 5650, "budget": 0, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "1440p budget preserves frame generation",
+    "gpu": "NVIDIA GeForce RTX 4060", "arch": "ada", "gb": 8,
+    "launch": {"resolution":"2560x1440"},
+    "settings": {"upscaler_mode":"ultra quality","frame_generation":"3x"},
+    "estimate": 6561, "budget": 7209, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 5060 Series X default 4K stops trimming below budget",
+    "gpu": "NVIDIA GeForce RTX 5060", "arch": "blackwell", "gb": 8,
+    "launch": {"console":"series-x"},
+    "settings": {"frame_generation":"4x","upscaler_mode":"native"},
+    "estimate": 9340, "budget": 7209, "verdict": "over",
+    "flagged": ["console","resolution","upscaler_mode","frame_generation","texture_detail"], "trim": ["texture_detail","texture_detail","frame_generation","upscaler_mode"]
+  },
+  {
+    "name": "RTX 4070 Series X 4K with RR and FG 2x",
+    "gpu": "NVIDIA GeForce RTX 4070", "arch": "ada", "gb": 12,
+    "launch": {"console":"series-x","resolution":"3840x2160","dlssPreset":"M"},
+    "settings": {"ray_reconstruction":"on","frame_generation":"2x","upscaler_mode":"quality"},
+    "estimate": 9912, "budget": 10814, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 5080 Series X default 4K with all frame features",
+    "gpu": "NVIDIA GeForce RTX 5080", "arch": "blackwell", "gb": 16,
+    "launch": {"console":"series-x","dlssPreset":"L"},
+    "settings": {"ray_reconstruction":"on","frame_generation":"4x","frame_warp":"on","upscaler_mode":"native"},
+    "estimate": 11456, "budget": 14784, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RX 9070 XT Series X ultrawide ignores NVIDIA features",
+    "gpu": "AMD Radeon RX 9070 XT", "arch": "rdna4", "gb": 16,
+    "launch": {"console":"series-x","resolution":"3440x1440","dlssPreset":"M"},
+    "settings": {"frame_generation":"2x","upscaler_mode":"native","ray_reconstruction":"on","neural_rendering":"on","frame_warp":"on"},
+    "estimate": 9090, "budget": 14784, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Unknown adapter and memory stay quiet",
+    "gpu": "Unknown adapter", "arch": "unknown", "gb": 0,
+    "launch": {"console":"series-x"},
+    "settings": {"frame_generation":"4x"},
+    "estimate": 7723, "budget": 0, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Turing INT8 precision forces preset M",
+    "gpu": "NVIDIA GeForce RTX 2080", "arch": "turing", "gb": 8,
+    "launch": {"dlssInt8":"m-int8"},
+    "settings": {},
+    "estimate": 5650, "budget": 7209, "verdict": "tight",
+    "flagged": ["dlssInt8"], "trim": ["dlssInt8"]
+  },
+  {
+    "name": "Ampere INT8 performance forces preset M",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"dlssInt8":"m-perf"},
+    "settings": {},
+    "estimate": 5650, "budget": 7209, "verdict": "tight",
+    "flagged": ["dlssInt8"], "trim": ["dlssInt8"]
+  },
+  {
+    "name": "Forced INT8 preset L also overrides the stock SR preset",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"dlssInt8":"l-perf","dlssPreset":"K"},
+    "settings": {},
+    "estimate": 5650, "budget": 7209, "verdict": "tight",
+    "flagged": ["dlssInt8"], "trim": ["dlssInt8"]
+  },
+  {
+    "name": "Ampere workstation preset L is compute heavy even at 16 GB",
+    "gpu": "NVIDIA RTX A4000", "arch": "ampere", "gb": 16,
+    "launch": {"dlssPreset":"L"},
+    "settings": {},
+    "estimate": 6150, "budget": 14784, "verdict": "tight",
+    "flagged": ["dlssPreset"], "trim": ["dlssPreset"]
+  },
+  {
+    "name": "RR uses its own model instead of regular or INT8 presets",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"dlssPreset":"M","dlssInt8":"m-perf"},
+    "settings": {"ray_reconstruction":"on"},
+    "estimate": 5930, "budget": 7209, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Disabling RR exposes an INT8 override and an underlying preset while tight",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console":"series-x","dlssInt8":"m-perf","dlssPreset":"L"},
+    "settings": {"ray_reconstruction":"on"},
+    "estimate": 7613, "budget": 7209, "verdict": "over",
+    "flagged": ["console","resolution","upscaler_mode","ray_reconstruction","texture_detail"], "trim": ["ray_reconstruction","dlssInt8","dlssPreset"]
+  },
+  {
+    "name": "Trim stops at tight with Frame Warp and FG still enabled",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console":"series-x","resolution":"2560x1440"},
+    "settings": {"ray_reconstruction":"on","frame_warp":"on","frame_generation":"2x","upscaler_mode":"performance"},
+    "estimate": 7145, "budget": 7209, "verdict": "tight",
+    "flagged": ["console","resolution","ray_reconstruction","frame_generation","frame_warp","texture_detail"], "trim": []
+  }
+]

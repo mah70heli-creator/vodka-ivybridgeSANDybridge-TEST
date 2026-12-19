@@ -141,6 +141,8 @@ impl LookMotion {
     }
 }
 
+// Screen data is available independently of native mouse aim and menu hooks.
+static SCREENS: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
@@ -193,6 +195,7 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    SCREENS.store(if blake3_hex == BUILD { base } else { 0 }, Ordering::Release);
     let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
     if !aim.native {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
@@ -260,7 +263,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::abort_lost_return("look_returned");
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
@@ -390,7 +393,7 @@ impl TickLock {
 fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed)
+    if !captured()
         || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
         || STICK_ROUTED.load(Ordering::Relaxed)
         || radial_wheel_active()
@@ -484,7 +487,7 @@ pub(crate) fn set_invert_y(on: bool) {
 
 /// Whether the mouse is captured for the look now.
 pub fn captured() -> bool {
-    CAPTURED.load(Ordering::Relaxed)
+    CAPTURED.load(Ordering::Relaxed) && !crate::modules::gameinput::mnk::menu_open()
 }
 
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
@@ -494,6 +497,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    let on = on && !crate::modules::gameinput::mnk::menu_open();
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
         discard_raw();
@@ -534,7 +538,7 @@ unsafe extern "system" fn raw_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
-    if msg == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+    if msg == WM_INPUT && captured() {
         raw_input(lparam);
     }
     // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
@@ -750,6 +754,30 @@ fn window_class(hwnd: usize) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// TrueKeys reads its own message-only window even when the title loses
+/// keyboard focus to a child. Only borrow that known mouse registration.
+/// Never change another device or overwrite a later owner's registration.
+pub(crate) fn truekeys_mouse() -> Option<windows_sys::Win32::UI::Input::RAWINPUTDEVICE> {
+    let device = registered_raw_devices()?.into_iter().find(|d| d.usUsagePage == 1 && d.usUsage == 2)?;
+    (window_class(device.hwndTarget as usize) == "TruekeysRawMouseInput").then_some(device)
+}
+
+pub(crate) fn redirect_menu_mouse(
+    from: windows_sys::Win32::Foundation::HWND,
+    to: windows_sys::Win32::UI::Input::RAWINPUTDEVICE,
+) -> bool {
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    if registered_raw_devices().is_none_or(|list| mouse_owner(&list, from) != MouseOwner::Ours) {
+        return false;
+    }
+    // SAFETY: one mouse registration, targeting a window of this process.
+    if unsafe { RegisterRawInputDevices(&to, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "settings: raw mouse transfer failed");
+        return false;
+    }
+    true
+}
+
 /// Windows keeps one raw mouse target per process. Only stop the thread
 /// after a successful query confirms the registration changed. The game
 /// window can then take over without a registration fight on every timer.
@@ -787,7 +815,7 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
     if foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
         register_raw(hwnd);
     }
-    if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+    if message == WM_INPUT && captured() {
         raw_input(lparam);
     }
 }
@@ -848,11 +876,11 @@ fn raw_input(lparam: isize) {
 
 /// Whether a HUD component of `hash` shows, in the HUD manager's sorted
 /// table (`entries`, `count` 16-byte entries), as the title's
-/// `0x1452295a0` judges it.
+/// `0x1452295a0` judges it. Missing or unrecognized components return None.
 ///
 /// # Safety
 /// `entries` points at `count` entries of the live table.
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> Option<bool> {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -867,22 +895,22 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
                 unsafe {
                     let comp = ((entry + 8) as *const u64).read_unaligned();
                     if !ptr_ok(comp) {
-                        return false;
+                        return None;
                     }
                     let vtbl = (comp as *const u64).read_unaligned();
                     if !ptr_ok(vtbl) || ((vtbl + 0x28) as *const u64).read_unaligned() != (base + HUD_STD_STATE_VFN) as u64 {
-                        return false;
+                        return None;
                     }
                     if ((comp + 0x3a) as *const u8).read() != 2 || ((comp + 0x38) as *const u16).read_unaligned() != 0 {
-                        return false;
+                        return Some(false);
                     }
                     let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
+                    return Some((vis & 2) != 0 || (vis & 1) == 0);
                 }
             }
         }
     }
-    false
+    None
 }
 
 /// The HUD manager's table: (entries, count), where it reads.
@@ -920,10 +948,8 @@ pub fn radial_wheel_active() -> bool {
             return false;
         }
         let Some((entries, count)) = hud_table(base) else { return false };
-        if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) || hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
-            return false;
-        }
-        hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
+        let visible = |hash| hud_comp_visible(base, entries, count, hash).unwrap_or(false);
+        !visible(HUD_PAUSE_MENU) && !visible(HUD_SHOP_MENU) && visible(HUD_QUICK_SELECT)
     }
 }
 
@@ -931,14 +957,30 @@ pub fn radial_wheel_active() -> bool {
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).
 pub fn menu_or_paused() -> Option<&'static str> {
-    let base = BASE.load(Ordering::Acquire);
+    screen_shown(BASE.load(Ordering::Acquire), false)
+}
+
+pub(crate) fn pad_screens_supported() -> bool {
+    SCREENS.load(Ordering::Acquire) != 0
+}
+
+/// Require positive evidence of gameplay. The map hook is optional, so
+/// also check the frontend, pause flags and pause HUD on controller-only runs.
+pub(crate) fn pad_gameplay() -> bool {
+    let base = SCREENS.load(Ordering::Acquire);
+    base != 0 && screen_shown(base, true).is_none()
+}
+
+/// Mouse aim historically allows the wheel and tolerates incomplete HUD
+/// state. A pad must retain its full travel in both cases.
+fn screen_shown(base: usize, pad: bool) -> Option<&'static str> {
     if base == 0 {
         return None;
     }
     if map_active() {
         return Some("map");
     }
-    // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    // SAFETY: both callers use only the mapped image of the supported build.
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0 {
@@ -953,24 +995,31 @@ pub fn menu_or_paused() -> Option<&'static str> {
         if byte(SYS_PAUSE) != 0 {
             return Some("sys_pause");
         }
-        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if player == 0 || (pad && !ptr_ok(player)) {
             return Some("no_local_player");
         }
         if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) {
+            let blocked = |hash| hud_comp_visible(base, entries, count, hash).unwrap_or(pad);
+            if blocked(HUD_PAUSE_MENU) {
                 return Some("pause_menu");
             }
-            if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
+            if blocked(HUD_SHOP_MENU) {
                 return Some("shop_menu");
             }
-            if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
-                return None;
+            if blocked(HUD_QUICK_SELECT) {
+                return pad.then_some("radial");
             }
+        } else if pad {
+            return Some("hud_unavailable");
         }
         if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
             return Some("extra_pause");
         }
         let modal = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
+        if pad && !ptr_ok(modal) {
+            return Some("modal_unavailable");
+        }
         if ptr_ok(modal) && ((modal + 0x14) as *const u32).read_unaligned() != 0 {
             return Some("modal");
         }
@@ -1345,7 +1394,7 @@ fn drag_pixels_delta(dx: i32, dy: i32, heading_deg: f32, zoom: f32) -> [f32; 2] 
 
 unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::abort_lost_return("map_cam_returned");
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
@@ -1816,6 +1865,72 @@ mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
 
     #[test]
+    fn pad_needs_clear_screens_even_without_mouse_hooks() {
+        use super::*;
+        use std::cell::Cell;
+        // Only the span of image globals the screen check reads. The HUD
+        // table, vtable and components are local to this test.
+        let data = vec![Cell::new(0u8); MENU_PAUSE + 1 - SYS_PAUSE];
+        let base = data.as_ptr() as usize - SYS_PAUSE;
+        let mut vtable = [0u64; 6];
+        vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
+        let components: [[Cell<u64>; 8]; 3] = Default::default();
+        let entries: [[Cell<u64>; 2]; 3] = Default::default();
+        for (i, hash) in [HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU].into_iter().enumerate() {
+            components[i][0].set(vtable.as_ptr() as u64);
+            entries[i][0].set(u64::from(hash));
+            entries[i][1].set(components[i].as_ptr() as u64);
+        }
+        let hud: [Cell<u64>; 6] = Default::default();
+        hud[4].set(entries.as_ptr() as u64);
+        hud[5].set(entries.len() as u64);
+        let modal: [Cell<u32>; 6] = Default::default();
+        let set = |rva: usize, value: u64| {
+            for (i, byte) in value.to_ne_bytes().into_iter().enumerate() {
+                data[rva - SYS_PAUSE + i].set(byte);
+            }
+        };
+        let play = || screen_shown(base, true).is_none();
+        assert!(!play());
+        set(LOCAL_PLAYER, base as u64);
+        assert!(!play());
+        set(UI_HUD_MGR, hud.as_ptr() as u64);
+        assert!(!play());
+        set(UI_MODAL_MGR, modal.as_ptr() as u64);
+        assert!(play());
+        for flag in [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE, EXTRA_PAUSE] {
+            data[flag - SYS_PAUSE].set(1);
+            assert!(!play());
+            data[flag - SYS_PAUSE].set(0);
+            assert!(play());
+        }
+        for (i, name) in ["pause_menu", "radial", "shop_menu"].into_iter().enumerate() {
+            components[i][7].set(2 << 16); // visible state at +0x3a
+            assert_eq!(screen_shown(base, true), Some(name));
+            assert_eq!(screen_shown(base, false), (name != "radial").then_some(name));
+            components[i][7].set(0);
+            assert!(play());
+        }
+        // Enter the map through pause, navigate, then return to play.
+        data[MENU_PAUSE - SYS_PAUSE].set(1);
+        assert!(!play());
+        components[0][7].set(2 << 16);
+        data[MENU_PAUSE - SYS_PAUSE].set(0);
+        assert!(!play());
+        components[0][7].set(0);
+        assert!(play());
+        modal[5].set(1);
+        assert!(!play());
+        modal[5].set(0);
+        assert!(play());
+        hud[5].set(2); // missing shop component
+        assert!(!play());
+        hud[5].set(3);
+        entries[1][1].set(0); // incomplete wheel entry
+        assert!(!play());
+    }
+
+    #[test]
     fn slow_camera_ticks_still_receive_recent_motion() {
         let motion = super::LookMotion::new();
         let mut last = 1_000_000;
@@ -1921,6 +2036,33 @@ mod tests {
         unsafe {
             DestroyWindow(ours);
             DestroyWindow(theirs);
+        }
+    }
+
+    #[test]
+    fn menu_restores_the_raw_mouse_only_while_it_still_owns_it() {
+        use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let _serial = RAW_INPUT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (plugin, menu, other) = (message_window(), message_window(), message_window());
+        assert!(register_mouse(plugin, RIDEV_INPUTSINK));
+        let saved = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: plugin };
+        let target = RAWINPUTDEVICE { hwndTarget: menu, dwFlags: 0, ..saved };
+        assert!(super::truekeys_mouse().is_none());
+        assert!(super::redirect_menu_mouse(plugin, target));
+        assert!(super::redirect_menu_mouse(menu, saved));
+        assert!(registered_raw_devices().unwrap().iter()
+            .any(|d| d.hwndTarget == plugin && d.dwFlags == RIDEV_INPUTSINK));
+        assert!(super::redirect_menu_mouse(plugin, target));
+        assert!(register_mouse(other, RIDEV_INPUTSINK));
+        assert!(!super::redirect_menu_mouse(menu, saved));
+        assert_eq!(mouse_owner(&registered_raw_devices().unwrap(), other), MouseOwner::Ours);
+        assert!(register_mouse(std::ptr::null_mut(), RIDEV_REMOVE));
+        // SAFETY: the message-only windows belong to this thread.
+        unsafe {
+            DestroyWindow(menu);
+            DestroyWindow(plugin);
+            DestroyWindow(other);
         }
     }
 

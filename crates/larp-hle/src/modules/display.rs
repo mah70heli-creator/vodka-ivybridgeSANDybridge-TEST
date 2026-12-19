@@ -3,6 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::io::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
@@ -133,13 +135,90 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// XAppCaptureTakeScreenshotResult from XAppCapture.h.
+#[repr(C)]
+struct XAppCaptureTakeScreenshotResult {
+    local_id: [u8; 250],
+    available_formats: u16,
+}
+
+const _: () = assert!(size_of::<XAppCaptureTakeScreenshotResult>() == 252);
+const _: () = assert!(align_of::<XAppCaptureTakeScreenshotResult>() == 2);
+const _: () = assert!(std::mem::offset_of!(XAppCaptureTakeScreenshotResult, local_id) == 0);
+const _: () =
+    assert!(std::mem::offset_of!(XAppCaptureTakeScreenshotResult, available_formats) == 250);
+
+impl XAppCaptureTakeScreenshotResult {
+    fn sdr(id: &str) -> Option<Self> {
+        const SDR: u16 = 1;
+        let mut result = Self {
+            local_id: [0; 250],
+            available_formats: SDR,
+        };
+        if id.len() >= result.local_id.len() {
+            return None;
+        }
+        result.local_id[..id.len()].copy_from_slice(id.as_bytes());
+        Some(result)
+    }
+}
+
+extern "system" fn take_screenshot(
+    _: This,
+    _user: *const c_void,
+    result: *mut XAppCaptureTakeScreenshotResult,
+) -> HRESULT {
+    screenshot_with(result, save_screenshot)
+}
+
+type Screenshot = Result<XAppCaptureTakeScreenshotResult, Box<dyn std::error::Error>>;
+
+fn screenshot_with(
+    result: *mut XAppCaptureTakeScreenshotResult,
+    save: impl FnOnce() -> Screenshot,
+) -> HRESULT {
+    use windows_sys::Win32::Foundation::E_FAIL;
+
+    if result.is_null() {
+        return super::xasync::E_INVALIDARG;
+    }
+    match save() {
+        Ok(value) => put(result, value),
+        Err(e) => {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::warn!(error = %e, "screenshot: PNG not saved, check the data directory and try again in photo mode (said once)"));
+            E_FAIL
+        }
+    }
+}
+
+fn save_screenshot() -> Screenshot {
+    let folder = larp_core::config::Config::load()?.data_subdir("screenshots")?;
+    let (id, png) = larp_gpu::capture::photo::capture_png()?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let local_id = format!("photo-{timestamp}-{}-{id}", std::process::id());
+    let result = XAppCaptureTakeScreenshotResult::sdr(&local_id).ok_or("screenshot ID too long")?;
+    let path = folder.join(format!("{local_id}.png"));
+    larp_core::policy::ensure_outside_repo(&path)?;
+    write_new(&path, |file| file.write_all(&png))?;
+    tracing::info!(%local_id, "screenshot: saved PNG in the data directory's screenshots folder");
+    Ok(result)
+}
+
+fn write_new(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut file = std::fs::File::create_new(path)?;
+    if let Err(error) = write(&mut file) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
@@ -167,3 +246,76 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn screenshot_layout_and_sdr_id_are_exact() {
+        type Output = XAppCaptureTakeScreenshotResult;
+        assert_eq!((size_of::<Output>(), align_of::<Output>()), (252, 2));
+        assert_eq!(std::mem::offset_of!(Output, local_id), 0);
+        assert_eq!(std::mem::offset_of!(Output, available_formats), 250);
+        assert_eq!(CAPTURE_VTABLE.0[5], take_screenshot as *const ());
+        let max = Output::sdr(&"a".repeat(249)).unwrap();
+        assert_eq!(&max.local_id[..249], &[b'a'; 249]);
+        assert_eq!(max.local_id[249], 0);
+        assert_eq!(max.available_formats, 1);
+        assert!(Output::sdr(&"a".repeat(250)).is_none());
+    }
+
+    #[test]
+    fn screenshot_writes_only_on_success_and_preserves_guards() {
+        assert_eq!(
+            take_screenshot(null(), null(), null_mut()),
+            super::super::xasync::E_INVALIDARG
+        );
+        let mut guarded = [0xA5A5u16; 128];
+        let out = guarded[1..]
+            .as_mut_ptr()
+            .cast::<XAppCaptureTakeScreenshotResult>();
+        assert_eq!(
+            screenshot_with(out, || Err("readback failed".into())),
+            E_FAIL
+        );
+        assert_eq!(guarded, [0xA5A5; 128]);
+        assert_eq!(
+            screenshot_with(out, || Ok(
+                XAppCaptureTakeScreenshotResult::sdr("id").unwrap()
+            )),
+            0
+        );
+        assert_eq!(guarded[0], 0xA5A5);
+        assert_eq!(guarded[1], u16::from_ne_bytes(*b"id"));
+        assert_eq!(guarded[2..126], [0; 124]);
+        assert_eq!(guarded[126], 1);
+        assert_eq!(guarded[127], 0xA5A5);
+    }
+
+    #[test]
+    fn screenshot_collision_and_failed_writes_never_remove_another_file() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("photo-test-{}-{nonce}.png", std::process::id()));
+        let denied = std::io::ErrorKind::PermissionDenied;
+        for bytes in [b"".as_slice(), b"partial"] {
+            let failure = write_new(&path, |file| {
+                file.write_all(bytes)?;
+                Err(denied.into())
+            });
+            assert_eq!(failure.unwrap_err().kind(), denied);
+            assert!(!path.exists());
+        }
+        write_new(&path, |file| file.write_all(b"complete")).unwrap();
+        let collision = write_new(&path, |_| unreachable!()).unwrap_err();
+        assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+        std::fs::remove_file(path).unwrap();
+    }
+}

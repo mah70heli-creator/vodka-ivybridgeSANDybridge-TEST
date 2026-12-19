@@ -103,6 +103,11 @@ thread_local! {
     static WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether the caller is running on the `larp-submit-ahead` worker thread.
+pub(crate) fn on_worker() -> bool {
+    WORKER.get()
+}
+
 fn lock() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }

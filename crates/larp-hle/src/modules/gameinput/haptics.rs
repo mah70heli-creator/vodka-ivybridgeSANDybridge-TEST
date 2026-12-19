@@ -34,6 +34,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Condvar;
 use std::sync::Mutex;
 
+#[cfg(all(windows, feature = "diagnostics"))]
+mod cadence;
+
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
 /// position independent).
@@ -243,6 +246,11 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    // SAFETY: the displaced prologue reads this live group's output object.
+    unsafe {
+        cadence::observe(group);
+    }
     let feedback = super::Feedback::current();
     if feedback.enabled() && ACTIVE.load(Ordering::Relaxed) {
         let base = IMAGE.load(Ordering::Relaxed);
@@ -461,6 +469,29 @@ pub(super) fn reset_for_test() {
     LIVE_DISABLED.store(false, Ordering::Release);
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookDisabledBy {
+    Haptics,
+    DualSense,
+}
+
+// Only Auto consults the HID setting. Explicit haptics can use USB audio
+// independently of HID.
+#[cfg(windows)]
+fn hook_disabled_by(
+    setting: HapticsSetting,
+    mode: impl FnOnce() -> super::playstation::Mode,
+) -> Option<HookDisabledBy> {
+    match setting {
+        HapticsSetting::Off => Some(HookDisabledBy::Haptics),
+        HapticsSetting::Auto if mode() == super::playstation::Mode::Off => {
+            Some(HookDisabledBy::DualSense)
+        }
+        HapticsSetting::Auto | HapticsSetting::ForceOn => None,
+    }
+}
+
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
 /// connects later; `LARP_DS_HAPTICS=0` disables it).
@@ -473,25 +504,37 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
-    match setting {
-        HapticsSetting::Off => {
+    match hook_disabled_by(setting, super::playstation::mode) {
+        Some(HookDisabledBy::Haptics) => {
+            #[cfg(feature = "diagnostics")]
+            cadence::on_hook(Err(
+                "LARP_DS_HAPTICS=0 disables the mixer hook. Restore Auto for haptics and DualSense, then restart.",
+            ));
             tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
             return;
         }
-        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
+        Some(HookDisabledBy::DualSense) => {
+            #[cfg(feature = "diagnostics")]
+            cadence::on_hook(Err(
+                "LARP_DUALSENSE=0 disables the mixer hook with automatic haptics. Restore Auto for DualSense and restart.",
+            ));
             tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
             return;
         }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => {}
+        None => {}
     }
     LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
+        #[cfg(feature = "diagnostics")]
+        cadence::on_hook(Err("mixer output step outside the main image"));
         return;
     }
     let at = base + OUTPUT_STEP;
     // SAFETY: inside the mapped image (checked above); nothing runs yet.
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, OUTPUT_PROLOGUE.len()) };
     if found != OUTPUT_PROLOGUE {
+        #[cfg(feature = "diagnostics")]
+        cadence::on_hook(Err("unexpected mixer output step prologue"));
         tracing::warn!(
             "haptics: not hooked, the mixer's output step is not the expected code (another build?)"
         );
@@ -513,6 +556,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     }
     .cast::<u8>();
     if trampoline.is_null() {
+        #[cfg(feature = "diagnostics")]
+        cadence::on_hook(Err("mixer trampoline allocation failed"));
         return;
     }
     // SAFETY: our page: the displaced prologue, then a jump back after it.
@@ -542,6 +587,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             &mut old,
         ) == 0
         {
+            #[cfg(feature = "diagnostics")]
+            cadence::on_hook(Err("mixer output step not writable"));
             tracing::warn!("haptics: not hooked, the mixer's code would not become writable");
             return;
         }
@@ -549,6 +596,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    #[cfg(feature = "diagnostics")]
+    cadence::on_hook(Ok(()));
     if setting == HapticsSetting::ForceOn || super::playstation::present() {
         start_player();
     } else {
@@ -854,6 +903,8 @@ pub(super) fn install() {
         return;
     }
     let Some(base) = crate::runtime::main_image() else {
+        #[cfg(feature = "diagnostics")]
+        cadence::on_hook(Err("main image unavailable"));
         return;
     };
     // SAFETY: called while the HLE modules are set up, before the title runs.
@@ -1011,6 +1062,37 @@ mod tests {
             "retry wait should wake promptly on USB reconnect or shutdown"
         );
         waker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixer_hook_respects_haptics_and_dualsense_modes() {
+        use super::super::playstation::Mode;
+
+        for mode in [Mode::Off, Mode::Auto, Mode::Both, Mode::Native] {
+            let blocker = |raw| hook_disabled_by(parse_haptics_setting(raw), || mode);
+            assert_eq!(blocker(Some("0")), Some(HookDisabledBy::Haptics));
+            assert_eq!(blocker(Some("1")), None);
+            for raw in [None, Some("auto")] {
+                assert_eq!(
+                    blocker(raw),
+                    (mode == Mode::Off).then_some(HookDisabledBy::DualSense)
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_haptics_skips_dualsense_mode_lookup() {
+        let mode = || -> super::super::playstation::Mode {
+            panic!("only Auto should consult LARP_DUALSENSE")
+        };
+        assert_eq!(
+            hook_disabled_by(HapticsSetting::Off, mode),
+            Some(HookDisabledBy::Haptics)
+        );
+        assert_eq!(hook_disabled_by(HapticsSetting::ForceOn, mode), None);
     }
 
     #[test]

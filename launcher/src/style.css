@@ -137,7 +137,7 @@ dd {
 }
 
 .subtle {
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 .selectable {
@@ -151,14 +151,14 @@ html[dir="rtl"] :is(
   .kb-pad-tag, .kb-pill-key, [data-kb-bind-esc], .kb-toolbar-path,
   .runtime-folder-tag, .runtimes-dir-text:has(+ [data-action="copy-runtime-dir"]),
   .setup-step.done .step-copy small, .rail-update-ver, .console-output,
-  .live-stat-val, .shader-pct, .shader-counter dd, [id^="progress-pct-"],
+  .shader-pct, .shader-counter dd, [id^="progress-pct-"],
   [data-ui-scale]:not([data-ui-scale="auto"]), [data-seg-key="frame_generation"]:not([data-seg-value="default"])
 ) {
   direction: ltr;
   unicode-bidi: isolate;
 }
 
-html[dir="rtl"] :is(.live-stat-val, .shader-counter dd, .setup-step.done .step-copy small, .kb-toolbar-path) {
+html[dir="rtl"] :is(.shader-counter dd, .setup-step.done .step-copy small, .kb-toolbar-path) {
   text-align: end;
 }
 
@@ -437,7 +437,7 @@ html[dir="rtl"] .console-empty {
   padding: 0 4px;
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 /* Status Dots */
@@ -519,7 +519,7 @@ html[dir="rtl"] .console-empty {
 .topbar-meta {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -674,7 +674,7 @@ html[dir="rtl"] .console-empty {
   border: 0;
   border-radius: var(--radius-xs);
   background: transparent;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   transition: color var(--dur) var(--ease), background var(--dur) var(--ease);
 }
 
@@ -785,7 +785,7 @@ html[dir="rtl"] .console-empty {
 }
 
 .input::placeholder {
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 .input[aria-invalid="true"] {
@@ -847,7 +847,7 @@ html[dir="rtl"] .console-empty {
   inset-inline-end: 10px;
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   pointer-events: none;
 }
 
@@ -917,7 +917,7 @@ html[dir="rtl"] .console-empty {
 }
 
 .slider-readout.is-default {
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 /* Monochrome Progress Bar */
@@ -986,7 +986,7 @@ html[dir="rtl"] .console-empty {
 
 .card-subtitle {
   font-size: 12px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 /* ============================================================================
@@ -1085,7 +1085,7 @@ html[dir="rtl"] .console-empty {
   font-size: 10px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 .telemetry-val {
@@ -1144,13 +1144,6 @@ html[dir="rtl"] .console-empty {
   text-overflow: ellipsis;
 }
 
-.shader-drawer-right {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: none;
-}
-
 .shader-pct {
   font-family: var(--font-mono);
   font-size: 13px;
@@ -1181,7 +1174,7 @@ html[dir="rtl"] .console-empty {
   font-size: 10.5px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 .shader-counter dd {
@@ -1310,7 +1303,7 @@ html[dir="rtl"] .console-empty {
 .step-copy small {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1354,7 +1347,7 @@ html[dir="rtl"] .console-empty {
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 .quick-pair {
@@ -1364,7 +1357,7 @@ html[dir="rtl"] .console-empty {
   flex-wrap: wrap;
 }
 
-/* Built-in MFG-Unlocker Inline Status Bar */
+/* Frame generation unlocker inline status bar */
 .mfg-inline-bar {
   display: flex;
   align-items: center;
@@ -1457,7 +1450,7 @@ html[dir="rtl"] .console-empty {
 .path-state-inline {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 .path-state-inline.ok {
@@ -1654,7 +1647,7 @@ html[dir="rtl"] .console-empty {
   font-weight: 600;
   letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   padding: 12px 0 6px;
   border-bottom: 1px solid var(--border);
 }
@@ -1820,7 +1813,7 @@ html[dir="rtl"] .console-empty {
   font-weight: 600;
   letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   border-top: 1px solid var(--border);
   background: var(--bg);
 }
@@ -1863,7 +1856,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 .empty-state {
   padding: 40px 24px;
   text-align: center;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   font-size: 13px;
 }
 
@@ -1909,7 +1902,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
   gap: 6px;
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   min-width: 0;
 }
 
@@ -1974,7 +1967,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 .runtime-folder-tag {
   font-family: var(--font-mono);
   font-size: 10.5px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 .runtime-detail {
@@ -2051,7 +2044,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 /* ============================================================================
- * CONSOLE VIEW
+ * LOGS VIEW
  * ============================================================================ */
 
 .console-shell {
@@ -2106,7 +2099,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 
 .log-row {
   display: grid;
-  grid-template-columns: 62px 44px minmax(0, 1fr);
+  grid-template-columns: 62px 10ch minmax(0, 1fr);
   gap: 10px;
   padding: 1px 16px;
   white-space: pre-wrap;
@@ -2118,31 +2111,44 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 .log-time {
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   user-select: none;
 }
 
 .log-src {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
   font-size: 10.5px;
   letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   user-select: none;
 }
 
-.log-row[data-source="stderr"] .log-src,
-.log-row[data-source="stderr"] .log-msg {
+.log-severity svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
+
+.log-row[data-level="warn"] :is(.log-msg, .log-severity) {
   color: var(--warn);
 }
 
-.log-row[data-source="launcher"] .log-msg {
-  color: var(--fg-muted);
+.log-row[data-level="error"] :is(.log-msg, .log-severity) {
+  color: var(--danger);
+}
+
+.log-msg mark {
+  background: var(--accent);
+  color: var(--accent-fg);
 }
 
 .console-empty {
   padding: 36px 20px;
   text-align: center;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   font-family: var(--font-mono);
   font-size: 12px;
 }
@@ -2229,7 +2235,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
   font-size: 10.5px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   margin-bottom: 9px;
 }
 
@@ -2295,7 +2301,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 
 .preset-tagline {
   font-size: 11.5px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   line-height: 1.25;
 }
 
@@ -2495,6 +2501,10 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* A nonzero duration also transitions inherited visibility on the header,
+     leaving Close hidden during the synchronous focus handoff. */
+  .palette-drawer, .palette-drawer * { transition: none !important; }
+
   *,
   *::before,
   *::after {
@@ -2506,53 +2516,8 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 
 
 /* ============================================================================
- * Auto-Updater Banner & Rail Version Button
+ * Auto-Updater Banner
  * ============================================================================ */
-
-.rail-update-btn {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  padding: 6px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg-subtle);
-  font-size: 11.5px;
-  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
-}
-
-.rail-update-btn:hover:not(:disabled) {
-  border-color: var(--border-strong);
-  background: var(--surface);
-  color: var(--fg);
-}
-
-.rail-update-btn:disabled {
-  opacity: 0.65;
-  cursor: default;
-}
-
-.rail-update-btn.has-update {
-  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.rail-update-ver {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  opacity: 0.85;
-}
-
-.rail-update-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .update-banner {
   display: flex;
@@ -2604,6 +2569,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 }
 
 .update-banner-track {
+  position: relative;
   height: 5px;
   width: 100%;
   border-radius: 999px;
@@ -2717,7 +2683,7 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 
 .kb-toolbar-hint {
   font-size: 11.5px;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
 }
 
 .kb-pad-tag {

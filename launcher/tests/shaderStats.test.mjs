@@ -2,6 +2,29 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ShaderStats } from '../src/shaderStats.ts'
 
+test('compile limits change and recover without replacing preparation progress', () => {
+  const stats = new ShaderStats()
+  stats.ingest('PROGRESS 2/5')
+  for (const reason of ['commit', 'ram']) {
+    for (const workers of [2, 1]) {
+      assert.ok(stats.ingest(`COMPILE_LIMIT ${reason} ${workers}`))
+      assert.deepEqual(stats.compileLimit, { reason, workers })
+      assert.equal(stats.summary(false), 'Shader preparation incomplete · Processed 2 / 5')
+    }
+  }
+  for (const text of ['COMPILE_LIMIT ram 0', 'COMPILE_LIMIT commit 3', 'COMPILE_LIMIT none 1',
+    'COMPILE_LIMIT other 2', 'log: COMPILE_LIMIT none 0', 'COMPILE_LIMIT ram 2 extra']) {
+    assert.equal(stats.ingest(text), false)
+    assert.deepEqual(stats.compileLimit, { reason: 'ram', workers: 1 })
+  }
+  assert.ok(stats.ingest('COMPILE_LIMIT none 0'))
+  assert.equal(stats.compileLimit, null)
+  stats.ingest('COMPILE_LIMIT commit 2')
+  stats.ingest('prepared 5/5 shaders (1 cached, 4 newly translated, 4 pipelines, 0 skipped)')
+  assert.equal(stats.compileLimit, null)
+  assert.equal(stats.pipelines, 4)
+})
+
 test('cold and warm runs process the same containers and count skips separately', () => {
   for (const [cached, translated] of [[0, 25753], [25753, 0]]) {
     const stats = new ShaderStats()

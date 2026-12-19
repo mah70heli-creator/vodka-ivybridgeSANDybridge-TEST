@@ -12,7 +12,7 @@ use larp_game::sgd5;
 use larp_shader::Container;
 use memchr::memmem;
 
-use super::{MAX_FILE, sources};
+use super::MAX_FILE;
 
 const BLOCK: usize = 1 << 20;
 // Match larp-shader/src/dxbc.rs. Reject impossible tables before a large
@@ -41,6 +41,22 @@ fn cover(spans: &mut Vec<Range<usize>>, bytes: Range<usize>) {
     }
 }
 
+// A small file and a candidate window use the same streaming paths. Stop
+// before parsing the next container if the queue closes.
+fn visit_slice(data: &[u8], packed: bool, emit: &mut impl FnMut(Cow<'_, [u8]>) -> bool) -> bool {
+    if packed {
+        return sgd5::unpacked(data).all(|bytes| emit(Cow::Owned(bytes)));
+    }
+    for at in memmem::find_iter(data, b"DXBC") {
+        if let Ok(shader) = Container::parse(&data[at..])
+            && !emit(Cow::Borrowed(shader.raw))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Stop reading candidates as soon as the downstream queue declines a record.
 pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
     let mut file = File::open(path)?;
@@ -53,13 +69,10 @@ pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) ->
         let mut data = Vec::new();
         reserve(&mut data, len)?;
         file.take(len as u64).read_to_end(&mut data)?;
-        for source in sources(&data) {
-            if let Some(bytes) = source.bytes()
-                && !emit(bytes)
-            {
-                return Ok(());
-            }
+        if sgd5::is_sgd5(&data) && !visit_slice(&data, true, &mut emit) {
+            return Ok(());
         }
+        visit_slice(&data, false, &mut emit);
         return Ok(());
     }
     scan(&mut file, len, emit)
@@ -134,23 +147,8 @@ fn scan(
             if input.by_ref().take(size as u64).read_to_end(&mut buf)? < size {
                 len = range.start + buf.len();
             }
-            let data = &buf[..];
-            if is_packed {
-                for record in sgd5::records(data) {
-                    if let Some(bytes) = record.unpack()
-                        && !emit(Cow::Owned(bytes))
-                    {
-                        return Ok(());
-                    }
-                }
-            } else {
-                for at in memmem::find_iter(data, b"DXBC") {
-                    if let Ok(shader) = Container::parse(&data[at..])
-                        && !emit(Cow::Borrowed(shader.raw))
-                    {
-                        return Ok(());
-                    }
-                }
+            if !visit_slice(&buf, is_packed, &mut emit) {
+                return Ok(());
             }
         }
     }
@@ -159,6 +157,7 @@ fn scan(
 
 #[cfg(test)]
 mod tests {
+    use super::super::sources;
     use super::*;
     use std::io::Cursor;
 
@@ -196,6 +195,34 @@ mod tests {
         .unwrap();
         assert_eq!(got, expected);
         got
+    }
+
+    #[test]
+    fn packed_records_precede_raw_and_can_stop_both_scan_paths() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("vodka-mixed-{}-{nonce}", std::process::id()));
+        for padding in [0, BLOCK] {
+            let mut data = raw(1, 32);
+            data.extend_from_slice(PACKED);
+            data.extend_from_slice(PACKED);
+            data.resize(data.len() + padding, 0);
+            data.extend_from_slice(b"SGD5");
+            std::fs::write(&path, data)?;
+            let mut ids = Vec::new();
+            visit(&path, |bytes| {
+                ids.push(bytes[4]);
+                false
+            })?;
+            assert_eq!(ids, [0]);
+            ids.clear();
+            visit(&path, |bytes| {
+                ids.push(bytes[4]);
+                true
+            })?;
+            std::fs::remove_file(&path)?;
+            assert_eq!(ids, [0, 0, 1]);
+        }
+        Ok(())
     }
 
     #[test]

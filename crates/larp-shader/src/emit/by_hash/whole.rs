@@ -29,6 +29,14 @@
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
+    // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
+    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows. The
+    // stripped form meets at 144 group barriers a pass (128 threads); paired lanes at 1
+    // (64 threads, two console lanes each). Reversed via LARP_PAIRED_SHADOWS=0.
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -245,12 +253,13 @@
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
 
-    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88.
+    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88; paired-lane route
+    // adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1), reversible via LARP_PAIRED_SHADOWS=0.
     // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
     // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
     // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
     // form on 32-lane hosts (its waterfall reads at 0x2510-0x252c fail the allocation-idiom check).
-    (0x2620_6188_6907_2a85, Rule::WaveWide),
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
     // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
     // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
     // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four

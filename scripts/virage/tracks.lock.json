@@ -1,0 +1,183 @@
+{
+  "version": "0.7.0",
+  "tools": {
+    "record.py": "c08d159c6f1b2e44ab75d015768b06eaf75b83c72c7fb253a1ebeafb890ca4e1",
+    "virage/__init__.py": "7366882744e98ba8b24221da67d6657f89238908deff4924f815e8e782cceb09",
+    "virage/__main__.py": "ae695685783268d50a9a2b4fefa5a3776e11f08cbb4987ba66cd3dbc5fc3c39c",
+    "virage/inject.py": "72efc7461cda587ea66dbaf552e841eac355559081ecc43b16a83179a9e7b20b",
+    "virage/record.py": "7023a1dd53cb32f3a55330c8cfa6186c621dde76dae0570bf4babb7851bbfa87",
+    "virage/track_config.py": "d312fd96da61f27b528fb362106f6b8be380b5af6840a5391c7f938f4244d7c4",
+    "local/tools/virage.dll": "f451eaa6a9b5a64f4fb5c2c0df3edcc8798f30ec4d0de11fafaf12da3fce820a",
+    "sample-load.ps1": "96400e2c9933284694148d599eb238f7446f275ba3394febf6468fb01a4fc537"
+  },
+  "tracks": {
+    "vodka-fast-drive-visual": {
+      "sha256": "c36352fb7989021472c3f025003e50d8f4d66a497bd2bc6877d6739effb460f8",
+      "sourceSha256": "408b9c238474e0efb91c8c44a8aa581aef0fa2432a00351dc9bf3fc32ce022bf",
+      "passes": [
+        {
+          "index": 1,
+          "name": "day-night",
+          "id": "camera-path-v1",
+          "requested_seconds": 172,
+          "part": "fast-drive",
+          "part_sha256": "126c20ebe6871e66eebaac5c8042ee76e2023e636a2e8bba0ca957d44698e958",
+          "camera_nudge_s": 25,
+          "routeSha256": "7e0df145af78286e71b46bc1d036b47325c06e0191dd98afd251b2a88752ba58"
+        }
+      ]
+    },
+    "vodka-gate": {
+      "sha256": "9dacd9574ada189df7b1accb8697c052f2965613d75dd3a5dcbe1c49de91f6a1",
+      "sourceSha256": "234e8ff7744ae0763aa9ddc9cf87575e7e22514c3b3370af06015152320a6a05",
+      "passes": [
+        {
+          "index": 1,
+          "name": "day-night",
+          "id": "camera-path-v1",
+          "requested_seconds": 46,
+          "part": "jason-house",
+          "part_sha256": "45dd403550e1e24c12b4b2466358a3dc40fc8b0e20568bb4bf22f30b395c67fa",
+          "camera_nudge_s": 25,
+          "routeSha256": "e96b250b7a667111cccd1a8283b2f6ea4e81dec96b551783fbc6a40cb11b389c"
+        },
+        {
+          "index": 2,
+          "name": "day-night",
+          "id": "camera-flyover-v1",
+          "requested_seconds": 60,
+          "part": "vice-city-downtown-1",
+          "part_sha256": "03d5bcfa74f676be5eec11c37a2630d56249d3331020cfa10785e8890a4bafa2",
+          "camera_nudge_s": 25,
+          "routeSha256": "dd3ab59495710bcf1115bf8c088e69f89226b5571048fc4a393ea50544da5935"
+        },
+        {
+          "index": 3,
+          "name": "day-night",
+          "id": "camera-path-v1",
+          "requested_seconds": 172,
+          "part": "fast-drive",
+          "part_sha256": "126c20ebe6871e66eebaac5c8042ee76e2023e636a2e8bba0ca957d44698e958",
+          "camera_nudge_s": 25,
+          "routeSha256": "7e0df145af78286e71b46bc1d036b47325c06e0191dd98afd251b2a88752ba58"
+        }
+      ]
+    },
+    "vodka-rain-gate": {
+      "sha256": "b4b30b811529cb014ba6c33cbd7b9e1f1e550e9903770f48232f7cff68036f23",
+      "sourceSha256": "b4b30b811529cb014ba6c33cbd7b9e1f1e550e9903770f48232f7cff68036f23",
+      "passes": [
+        {
+          "index": 1,
+          "name": "rain-day-night",
+          "id": "camera-flyover-v1",
+          "requested_seconds": 45,
+          "camera_nudge_s": 20,
+          "routeSha256": "11b7de9d863415c42cd53789af026416f2ee4585031c7ba535497df7c6b45b24"
+        }
+      ]
+    },
+    "vodka-visual-all-zones": {
+      "sha256": "927e2cb5ab0b757f3d8cd357369ca52cceb162a870a7bad0c8d64e688fc80695",
+      "sourceSha256": "b8dedb12326462b0d023e64377322233c2efe7d6c08d1fefe370090e41d9b053",
+      "passes": [
+        {
+          "index": 1,
+          "name": "day-night",
+          "id": "camera-path-v1",
+          "requested_seconds": 46,
+          "part": "jason-house",
+          "part_sha256": "45dd403550e1e24c12b4b2466358a3dc40fc8b0e20568bb4bf22f30b395c67fa",
+          "camera_nudge_s": 25,
+          "routeSha256": "e96b250b7a667111cccd1a8283b2f6ea4e81dec96b551783fbc6a40cb11b389c"
+        },
+        {
+          "index": 2,
+          "name": "day-night",
+          "id": "camera-flyover-v1",
+          "requested_seconds": 60,
+          "part": "vice-city-downtown-1",
+          "part_sha256": "03d5bcfa74f676be5eec11c37a2630d56249d3331020cfa10785e8890a4bafa2",
+          "camera_nudge_s": 25,
+          "routeSha256": "dd3ab59495710bcf1115bf8c088e69f89226b5571048fc4a393ea50544da5935"
+        },
+        {
+          "index": 3,
+          "name": "day-night",
+          "id": "camera-path-v1",
+          "requested_seconds": 172,
+          "part": "fast-drive",
+          "part_sha256": "126c20ebe6871e66eebaac5c8042ee76e2023e636a2e8bba0ca957d44698e958",
+          "camera_nudge_s": 25,
+          "routeSha256": "7e0df145af78286e71b46bc1d036b47325c06e0191dd98afd251b2a88752ba58"
+        },
+        {
+          "index": 4,
+          "name": "day-night",
+          "id": "camera-flyover-v1",
+          "requested_seconds": 60,
+          "part": "abismo-key-road",
+          "part_sha256": "29acd913e95417a970691f7dcf025bed1f1ec50eff81cdbf42896ecb2672bbd2",
+          "camera_nudge_s": 25,
+          "routeSha256": "061db1c5ea67a354681242d0c1d124cf76290120dab52f0024f6b443ee5a3f2e"
+        },
+        {
+          "index": 5,
+          "name": "day-night",
+          "id": "camera-flyover-v1",
+          "requested_seconds": 60,
+          "part": "atlantic-coast",
+          "part_sha256": "31b683d8ea8afb2f1df7ae4ae89439ea0c1805d4baee4d5e4a14216fb7d8d62d",
+          "camera_nudge_s": 25,
+          "routeSha256": "5f1ff3b0576095af188636cd40067face1dec571e7b2f72e5f3850a89c81215a"
+        },
+        {
+          "index": 6,
+          "name": "day-night",
+          "id": "camera-flyover-v1",
+          "requested_seconds": 60,
+          "part": "emerald-spring",
+          "part_sha256": "f24266b2518eea6f35f34b0a798cad664642178dd10465a18a0976481a3ad3be",
+          "camera_nudge_s": 25,
+          "routeSha256": "4d502e3ca7d9480ddfa8d1a7b592a5a5b6e9b149830794d77d5f21cecfd0d5a9"
+        },
+        {
+          "index": 7,
+          "name": "day-night",
+          "id": "camera-flyover-v1",
+          "requested_seconds": 51,
+          "part": "port-gellhorn-road",
+          "part_sha256": "a6febc8bfa4f2c6d64e376b5e01eff2294e462bfcdc25ccd8882787cb86c60d0",
+          "camera_nudge_s": 25,
+          "routeSha256": "07226d29043348d12ff78b6c18f7054e3903dd176ab4f729c872e9db986d7f15"
+        }
+      ]
+    },
+    "vodka-visual-gate": {
+      "sha256": "028f49dc0a474e50e90915ba2e3711114b597ab094dacda74735ebb2c810ee91",
+      "sourceSha256": "aa4b8d8ea149abf454edc446cdecc733ae773ad59895d95ee041bd99927671cc",
+      "passes": [
+        {
+          "index": 1,
+          "name": "day-night",
+          "id": "camera-path-v1",
+          "requested_seconds": 46,
+          "part": "jason-house",
+          "part_sha256": "45dd403550e1e24c12b4b2466358a3dc40fc8b0e20568bb4bf22f30b395c67fa",
+          "camera_nudge_s": 25,
+          "routeSha256": "e96b250b7a667111cccd1a8283b2f6ea4e81dec96b551783fbc6a40cb11b389c"
+        },
+        {
+          "index": 2,
+          "name": "day-night",
+          "id": "camera-flyover-v1",
+          "requested_seconds": 60,
+          "part": "vice-city-downtown-1",
+          "part_sha256": "03d5bcfa74f676be5eec11c37a2630d56249d3331020cfa10785e8890a4bafa2",
+          "camera_nudge_s": 25,
+          "routeSha256": "dd3ab59495710bcf1115bf8c088e69f89226b5571048fc4a393ea50544da5935"
+        }
+      ]
+    }
+  }
+}

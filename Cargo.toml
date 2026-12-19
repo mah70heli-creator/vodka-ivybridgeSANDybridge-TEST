@@ -1,57 +1,90 @@
-[package]
-name = "larp"
-description = "Command-line front end: inspect, census, convert, run."
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-publish.workspace = true
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
 
-[[bin]]
-name = "vodka"
-path = "src/main.rs"
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
 
-[dependencies]
-larp-core.workspace = true
-larp-pe.workspace = true
-larp-loader.workspace = true
-larp-hle.workspace = true
-larp-shader = { workspace = true, features = ["host"] }
-larp-game.workspace = true
-# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
-larp-gpu.workspace = true
-mimalloc.workspace = true
-anyhow.workspace = true
-# Static translation of AVX2/FMA/BMI/LZCNT/MOVBE title code on older CPUs (`ivy_bridge*.rs`).
-iced-x86.workspace = true
-blake3.workspace = true
-memchr.workspace = true
-clap.workspace = true
-walkdir.workspace = true
-larp-tracy.workspace = true
-larp-ultrawide.workspace = true
-tracing.workspace = true
+[workspace.dependencies]
+# Internal crates
+larp-core = { path = "crates/larp-core" }
+larp-pe = { path = "crates/larp-pe" }
+larp-loader = { path = "crates/larp-loader" }
+larp-hle = { path = "crates/larp-hle" }
+larp-gpu = { path = "crates/larp-gpu" }
+larp-shader = { path = "crates/larp-shader" }
+larp-formats = { path = "crates/larp-formats" }
+larp-pipeline = { path = "crates/larp-pipeline" }
+larp-game = { path = "crates/larp-game" }
+larp-tracy = { path = "crates/larp-tracy" }
+larp-ultrawide = { path = "crates/larp-ultrawide" }
+larp-deflate = { path = "crates/larp-deflate" }
+larp-opus = { path = "crates/larp-opus" }
 
-[features]
-# Debug-level logs and the debugging switches (frame capture, stack dumps,
-# the host debug layer, scripted keys). Off in a plain release build.
-diagnostics = [
-    "larp-core/diagnostics",
-    "larp-gpu/diagnostics",
-    "larp-hle/diagnostics",
-    "larp-loader/diagnostics",
-    "larp-shader/diagnostics",
-]
-# A Tracy profiler client (`larp-tracy`): zones, frame marks, plots and
-# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
-# release and diag builds.
-tracy = ["larp-tracy/tracy"]
-# NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
-# when asked for (`--features aftermath`).
-aftermath = ["larp-hle/aftermath"]
+# External crates
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
+fast-bcpack = "=0.2.0"
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+clap = { version = "4.6.9", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
+windows-sys = "0.61.2"
+windows = "0.62.2"
+windows-core = "0.62.2"
+blake3 = "1.8.7"
+memchr = "2.8.3"
+# x86-64 instruction decoding, for the loader's search of title code (MIT).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "encoder", "instr_info"] }
+# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+walkdir = "2.5.1"
+# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+opus-pure = "0.2.4"
+# The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
+# from C++ source with the host compiler, no malloc override).
+mimalloc = { version = "0.1.52", default-features = false }
 
-[lints]
-workspace = true
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
 
-[dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+undocumented_unsafe_blocks = "allow"
+
+[profile.dev.package."*"]
+# Dependencies (hashing, parsing) are hot paths when chewing through
+# gigabytes of game data; keep them fast even in debug builds.
+opt-level = 2
+
+[profile.release]
+debug = "line-tables-only"
+# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
+lto = "fat"
+codegen-units = 1
+
+# The development build: release code generation plus the `diagnostics`
+# feature (`cargo build --profile diag -p larp --features diagnostics`),
+# kept in its own folder so it does not evict the plain release build.
+[profile.diag]
+inherits = "release"
+
+# The profiling build: release code generation plus the `tracy` feature
+# (`cargo build --profile tracy -p larp --features tracy`), in its own
+# folder beside release and diag.
+[profile.tracy]
+inherits = "release"

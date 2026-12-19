@@ -173,10 +173,39 @@ static LONGEST: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 /// pipelines): how many, and their microseconds.
 static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
 
+/// GPU timestamps can be less than a microsecond apart. Keep nanoseconds
+/// through all the sums, converting to milliseconds only for the report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CommandTiming {
+    pub(crate) calls: u64,
+    pub(crate) ns: u64,
+    longest_ns: u64,
+}
+
+impl CommandTiming {
+    fn sample(ms: f64) -> Self {
+        let ns = (ms * 1e6).round() as u64;
+        Self { calls: 1, ns, longest_ns: ns }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.calls += other.calls;
+        self.ns += other.ns;
+        self.longest_ns = self.longest_ns.max(other.longest_ns);
+    }
+
+    pub(crate) fn ms_per_frame(self, frames: f64) -> f64 {
+        self.ns as f64 / 1e6 / frames
+    }
+
+    pub(crate) fn longest_ms(self) -> f64 {
+        self.longest_ns as f64 / 1e6
+    }
+}
+
 /// With `LARP_GPU_TIMING`: the commands' time on the card since the last
-/// line by what they ran (a pipeline, or the kind of command): how many,
-/// their microseconds, and the longest one's.
-static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
+/// line by what they ran (a pipeline, or the kind of command).
+static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, CommandTiming>>> = Mutex::new(None);
 
 /// What the timing run's commands read, as `State::placements` names it.
 /// The last four are the host's own buffers of programs that read title
@@ -195,8 +224,9 @@ const PC_WORDS: [&str; 4] = ["pcw", "pcb", "dir-pc", "strides-pc"];
 /// host copy in the PC's memory, the others; then by [`PC_WORDS`], binding
 /// anything in the PC's memory read on the common path, and the others;
 /// then those reading each of [`MEM_WORDS`] (a command may count in
-/// several): how many, microseconds.
-static MEM_TIMED: Mutex<[(u64, u64); 4 + MEM_WORDS.len()]> = Mutex::new([(0, 0); 4 + MEM_WORDS.len()]);
+/// several).
+static MEM_TIMED: Mutex<[CommandTiming; 4 + MEM_WORDS.len()]> =
+    Mutex::new([CommandTiming { calls: 0, ns: 0, longest_ns: 0 }; 4 + MEM_WORDS.len()]);
 
 /// How many of the timing run's slowest programs (by card time a frame,
 /// as the report ranks them) get their bindings said in the report.
@@ -232,7 +262,7 @@ pub(crate) fn where_note(key: String, text: String) {
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
-    let us = (ms * 1e3) as u64;
+    let sample = CommandTiming::sample(ms);
     // By where what it reads lives (`State::placements`, the note's
     // `{mem ...}`).
     if let Some(at) = op.rfind("{mem ") {
@@ -241,10 +271,7 @@ pub(crate) fn command_took(op: &str, ms: f64) {
         let pc = has("pcw") || has("pcb");
         let any_pc = PC_WORDS.iter().any(|w| has(w));
         let mut by = MEM_TIMED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut add = |i: usize| {
-            by[i].0 += 1;
-            by[i].1 += us;
-        };
+        let mut add = |i: usize| by[i].merge(sample);
         if pc {
             add(0);
         } else {
@@ -262,10 +289,7 @@ pub(crate) fn command_took(op: &str, ms: f64) {
         }
     }
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
-    e.0 += 1;
-    e.1 += us;
-    e.2 = e.2.max(us);
+    by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_default().merge(sample);
 }
 
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
@@ -278,6 +302,36 @@ fn command_key(op: &str) -> String {
         (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
         _ => head.split(' ').take(2).collect::<Vec<_>>().join(" "),
     }
+}
+
+#[derive(Default)]
+struct IndirectTimings {
+    compute: CommandTiming,
+    mesh: CommandTiming,
+    vertex: CommandTiming,
+    other: CommandTiming,
+    total: CommandTiming,
+}
+
+/// Classify the complete command keys by the first pipeline stage. Keep
+/// distinct pixel shader pairs intact for the per-pipeline ranking.
+fn indirect_timings(by: &[(String, CommandTiming)]) -> IndirectTimings {
+    let mut groups = IndirectTimings::default();
+    for (what, timing) in by {
+        let mut words = what.split_ascii_whitespace();
+        if words.next() != Some("indirect") {
+            continue;
+        }
+        let group = match words.next() {
+            Some("[compute") => &mut groups.compute,
+            Some("[mesh") => &mut groups.mesh,
+            Some("[vertex") => &mut groups.vertex,
+            _ => &mut groups.other,
+        };
+        group.merge(*timing);
+        groups.total.merge(*timing);
+    }
+    groups
 }
 
 /// The card was waited for `us` for a submission; `what` names it if it is
@@ -1260,35 +1314,43 @@ pub(crate) fn log(frames: f64) {
     }
     let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
-    by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
+    by.sort_by_key(|(_, timing)| std::cmp::Reverse(timing.ns));
     // All of them together, and by their first word: the forty lines below
     // are the heaviest only (100 of 226 ms waited in one run), and what the
     // commands do not account for is the layer's own lists (the card
     // copies' passes, preludes) and the waits themselves.
     if !by.is_empty() {
-        let mut kinds: Vec<(String, u64, u64)> = Vec::new();
-        for (what, (n, us, _)) in &by {
-            let word = what.split(' ').next().unwrap_or("").to_owned();
+        let mut all = CommandTiming::default();
+        let mut kinds: Vec<(&str, CommandTiming)> = Vec::new();
+        for (what, timing) in &by {
+            all.merge(*timing);
+            let word = what.split(' ').next().unwrap_or("");
             match kinds.iter_mut().find(|k| k.0 == word) {
-                Some(k) => (k.1, k.2) = (k.1 + n, k.2 + us),
-                None => kinds.push((word, *n, *us)),
+                Some(k) => k.1.merge(*timing),
+                None => kinds.push((word, *timing)),
             }
         }
-        kinds.sort_by_key(|k| std::cmp::Reverse(k.2));
-        let all: u64 = kinds.iter().map(|k| k.2).sum();
-        let text: Vec<String> =
-            kinds.iter().map(|(word, n, us)| format!("{word} {:.1} ms in {:.0}", *us as f64 / 1e3 / frames, *n as f64 / frames)).collect();
+        kinds.sort_by_key(|(_, timing)| std::cmp::Reverse(timing.ns));
+        let part = |t: CommandTiming| format!("{:.1} ms in {:.0}", t.ms_per_frame(frames), t.calls as f64 / frames);
+        let text: Vec<String> = kinds.iter().map(|(word, t)| format!("{word} {}", part(*t))).collect();
         tracing::debug!(
             "  the card's time by command (timing run), all {} kinds together: {:.1} ms a frame; by first word: {}",
             by.len(),
-            all as f64 / 1e3 / frames,
+            all.ms_per_frame(frames),
             text.join(", ")
         );
-    }
-    if !by.is_empty() {
+        let indirect = indirect_timings(&by);
+        let per_frame = |t: CommandTiming| format!("{:.3} ms in {:.2} calls", t.ms_per_frame(frames), t.calls as f64 / frames);
+        tracing::debug!(
+            "  the card's time by indirect pipeline (timing run), per frame: compute {}, mesh {}, vertex {}, other {}, total {}",
+            per_frame(indirect.compute),
+            per_frame(indirect.mesh),
+            per_frame(indirect.vertex),
+            per_frame(indirect.other),
+            per_frame(indirect.total),
+        );
         crate::bvh::timing_line(&by, frames);
         let mem = std::mem::take(&mut *MEM_TIMED.lock().unwrap_or_else(|e| e.into_inner()));
-        let part = |(n, us): (u64, u64)| format!("{:.1} ms in {:.0}", us as f64 / 1e3 / frames, n as f64 / frames);
         let words: Vec<String> = MEM_WORDS
             .iter()
             .zip(&mem[4..])
@@ -1315,24 +1377,24 @@ pub(crate) fn log(frames: f64) {
     // last report; and those whose commands note them until the next.
     let wanted: Vec<String> = by.iter().take(WHERE_COUNT).map(|(what, _)| what.clone()).collect();
     let seen = WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    for (rank, (what, (n, us, _))) in by.iter().take(WHERE_COUNT).enumerate() {
+    for (rank, (what, timing)) in by.iter().take(WHERE_COUNT).enumerate() {
         if let Some((text, noted)) = seen.get(what) {
             tracing::debug!(
                 "  where the slowest programs' memory is (timing run) #{}: {what}: {:.2} ms a frame in {:.1} commands \
                  a frame ({noted} noted since the last report; the last one): {text}",
                 rank + 1,
-                *us as f64 / 1e3 / frames,
-                *n as f64 / frames,
+                timing.ms_per_frame(frames),
+                timing.calls as f64 / frames,
             );
         }
     }
     *WHERE_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = wanted;
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    for (what, timing) in by.into_iter().take(40) {
         tracing::debug!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
-            us as f64 / 1e3 / frames,
-            n as f64 / frames,
-            longest as f64 / 1e3
+            timing.ms_per_frame(frames),
+            timing.calls as f64 / frames,
+            timing.longest_ms()
         );
     }
     tracing::debug!(
@@ -1574,4 +1636,68 @@ fn log_threads(frames: f64) {
         fence[5] as f64 / 1e3 / fence[4].max(1) as f64,
         100.0 * fence[6] as f64 / fence[4].max(1) as f64,
     );
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::{CommandTiming, command_key, indirect_timings};
+
+    #[test]
+    fn sub_microsecond_samples_round_to_nanoseconds_before_summing() {
+        let mut timing = CommandTiming::default();
+        for _ in 0..4_000 {
+            timing.merge(CommandTiming::sample(0.000_249_6));
+            timing.merge(CommandTiming::sample(0.000_250_4));
+        }
+        assert_eq!(timing.calls, 8_000);
+        assert_eq!(timing.ns, 2_000_000);
+        assert_eq!(timing.ms_per_frame(2.0), 1.0);
+        assert_eq!(timing.longest_ms(), 0.000_250);
+    }
+
+    #[test]
+    fn indirect_keys_keep_the_full_pipeline_pair() {
+        let key = |pixel: &str| {
+            command_key(&format!(
+                "indirect kind 1 max 4 at 0x10 [vertex 25ebc92075b62822, pixel {pixel}] targets [] | bindings"
+            ))
+        };
+        let first = key("48e74d16cbfa45e3");
+        let second = key("1702071f810bed34");
+        assert_eq!(first, "indirect [vertex 25ebc92075b62822, pixel 48e74d16cbfa45e3]");
+        assert_ne!(first, second);
+        let groups = indirect_timings(&[(first, CommandTiming::sample(0.25)), (second, CommandTiming::sample(0.5))]);
+        assert_eq!(groups.vertex.calls, 2);
+        assert_eq!(groups.vertex.ns, 750_000);
+        assert_eq!(groups.vertex.longest_ns, 500_000);
+        assert_eq!(groups.vertex, groups.total);
+    }
+
+    #[test]
+    fn indirect_groups_conserve_all_calls_and_time_beyond_top_forty() {
+        let mut by: Vec<_> = (0..40)
+            .map(|i| (format!("dispatch [compute {i:016x}]"), CommandTiming::sample(1.0)))
+            .collect();
+        let mut compute = CommandTiming::sample(0.2);
+        compute.merge(CommandTiming::sample(0.1));
+        by.extend([
+            (command_key("indirect [compute a53a7977fe762268]"), compute),
+            (command_key("indirect [mesh 0a2ea81ca59d6510, pixel 19acd330dacc8f32]"), CommandTiming::sample(0.16)),
+            (command_key("indirect [vertex 25ebc92075b62822, pixel 48e74d16cbfa45e3]"), CommandTiming::sample(0.08)),
+            (command_key("indirect [unknown abc, pixel def]"), CommandTiming::sample(0.04)),
+            (command_key("indirect kind 7 max 1"), CommandTiming::sample(0.02)),
+            (command_key("indirectly [compute abc]"), CommandTiming::sample(0.01)),
+        ]);
+        let groups = indirect_timings(&by);
+        assert_eq!(groups.compute, compute);
+        assert_eq!(groups.mesh, CommandTiming::sample(0.16));
+        assert_eq!(groups.vertex, CommandTiming::sample(0.08));
+        assert_eq!((groups.other.calls, groups.other.ns), (2, 60_000));
+        let mut sum = CommandTiming::default();
+        for group in [groups.compute, groups.mesh, groups.vertex, groups.other] {
+            sum.merge(group);
+        }
+        assert_eq!(sum, groups.total);
+        assert_eq!((sum.calls, sum.ns), (6, 600_000));
+    }
 }

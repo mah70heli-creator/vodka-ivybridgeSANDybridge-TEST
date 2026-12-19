@@ -36,9 +36,13 @@ fn bits(p: PadState) -> u16 {
 }
 
 impl Taps {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     pub(super) fn poll(&mut self, mut keys: PadState, active: bool, now: u64) -> PadState {
         if !active {
-            *self = Taps::default();
+            self.reset();
             return keys;
         }
         let down = bits(keys);

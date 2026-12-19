@@ -1,7 +1,7 @@
 import type { Language } from './types'
 
 export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
-  ['auto', 'System Default'],
+  ['auto', 'Follow system language'],
   ['en', 'English'],
   ['ar', 'العربية'],
   ['zh-CN', '简体中文'],
@@ -14,6 +14,7 @@ export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
   ['it', 'Italiano'],
   ['pl', 'Polski'],
   ['tr', 'Türkçe'],
+  ['ja', '日本語'],
   ['ko', '한국어'],
 ]
 
@@ -34,6 +35,7 @@ const catalogs: Record<Locale, () => Promise<Messages>> = {
   'it': async () => (await import('./locales/it')).default,
   'pl': async () => (await import('./locales/pl')).default,
   'tr': async () => (await import('./locales/tr')).default,
+  'ja': async () => (await import('./locales/ja')).default,
   'ko': async () => (await import('./locales/ko')).default,
 }
 
@@ -74,13 +76,28 @@ export function getLanguage(): Locale {
   return language
 }
 
+/** Joins short facts in one line, such as a date and a slot count. */
+export function listSeparator(): string {
+  const language = getLanguage()
+  return language === 'ar' ? '، ' : /^(zh|ja)/.test(language) ? '、' : ', '
+}
+
 export function t(source: string, ...args: (string | number)[]): string {
   const text = Object.hasOwn(messages, source) ? messages[source] : source
   if (!args.length) return text
-  return text.replace(/\{(\d+)\}/g, (key, index) => {
+  // Keep the two operands together in an RTL sentence. The inner isolates
+  // still protect each operand (including Arabic digits and localized units).
+  const template = language === 'ar'
+    ? text.replace(/\{\d+\}\s*[/-]\s*\{\d+\}/g, '\u2066$&\u2069')
+    : text
+  const formatted = template.replace(/\{(\d+)\}/g, (key, index) => {
     const value = args[Number(index)]
     if (value == null) return key
     // Keep paths, hardware names and dimensions readable inside Arabic sentences.
     return language === 'ar' && value !== '' ? '\u2068' + value + '\u2069' : String(value)
   })
+  // Runtime downloads also join two separately formatted sizes with a slash.
+  // Keep each value with its unit and the separator between two LTR runs.
+  if (language === 'ar' && /^\{0\} (?:[KMG]i?)?B$/.test(source)) return '\u200e\u2066' + formatted + '\u2069\u200e'
+  return formatted
 }

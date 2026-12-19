@@ -1,0 +1,576 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "revision": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+    "uuid": {"type": "string", "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"},
+    "utc": {"type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?Z$"},
+    "reference": {
+      "type": "object",
+      "properties": {
+        "role": {"type": "string", "minLength": 1},
+        "path": {"type": "string", "minLength": 1},
+        "bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["role", "path", "bytes", "sha256"],
+      "additionalProperties": false
+    },
+    "package": {
+      "type": "object",
+      "properties": {
+        "revision": {"$ref": "#/$defs/revision"},
+        "buildId": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1},
+        "files": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 3},
+        "sidecarsSha256": {"$ref": "#/$defs/sha256"},
+        "payloadSha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["revision", "buildId", "version", "files", "sidecarsSha256", "payloadSha256"],
+      "additionalProperties": false
+    },
+    "settings": {
+      "type": "object",
+      "properties": {
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "internalScale": {"type": "integer", "minimum": 1},
+        "preset": {"type": "string", "minLength": 1},
+        "upscaler": {"type": "string", "minLength": 1},
+        "quality": {"type": "string", "minLength": 1},
+        "rr": {"type": "boolean"},
+        "fg": {"type": "boolean"},
+        "frameCap": {"type": "integer", "minimum": 0},
+        "sync": {"type": "boolean"},
+        "hdr": {"type": "boolean"},
+        "overrides": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 0},
+        "weather": {"type": "string", "minLength": 1},
+        "time": {"type": "string", "minLength": 1},
+        "profile": {"type": "string", "minLength": 1},
+        "adapter": {"type": "string", "minLength": 1},
+        "driver": {"type": "string", "minLength": 1},
+        "vramMB": {"type": "integer", "minimum": 7500},
+        "lazy": {"type": "boolean"}
+      },
+      "required": [
+        "width",
+        "height",
+        "internalScale",
+        "preset",
+        "upscaler",
+        "quality",
+        "rr",
+        "fg",
+        "frameCap",
+        "sync",
+        "hdr",
+        "overrides",
+        "weather",
+        "time",
+        "profile",
+        "adapter",
+        "driver",
+        "vramMB",
+        "lazy"
+      ],
+      "additionalProperties": false
+    },
+    "check": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "scope": {"type": "string", "minLength": 1},
+        "status": {"enum": ["pass", "fail", "unverified", "review"]},
+        "observed": {},
+        "expected": {},
+        "evidenceRefs": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 0}
+      },
+      "required": ["id", "scope", "status", "observed", "expected", "evidenceRefs"],
+      "additionalProperties": false
+    },
+    "leg": {
+      "type": "object",
+      "properties": {
+        "index": {"type": "integer", "minimum": 1},
+        "route": {"type": "string", "minLength": 1},
+        "valid": {"type": "boolean"},
+        "reasons": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 0}
+      },
+      "required": ["index", "route", "valid", "reasons"],
+      "additionalProperties": false
+    },
+    "subject": {
+      "type": "object",
+      "properties": {
+        "runId": {"type": "string", "minLength": 1},
+        "evidenceSha256": {"$ref": "#/$defs/sha256"},
+        "payloadSha256": {"$ref": "#/$defs/sha256"},
+        "settingsSha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["runId", "evidenceSha256", "payloadSha256", "settingsSha256"],
+      "additionalProperties": false
+    },
+    "schedule": {
+      "type": "object",
+      "properties": {
+        "index": {"type": "integer", "minimum": 1},
+        "route": {"type": "string", "minLength": 1},
+        "seconds": {"type": "integer", "minimum": 1},
+        "identitySha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["index", "route", "seconds", "identitySha256"],
+      "additionalProperties": false
+    },
+    "telemetry": {
+      "type": "object",
+      "properties": {
+        "startQpcNs": {"type": "integer", "minimum": 1},
+        "endQpcNs": {"type": "integer", "minimum": 1},
+        "samples": {"type": "integer", "minimum": 1},
+        "logSha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["startQpcNs", "endQpcNs", "samples", "logSha256"],
+      "additionalProperties": false
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "runId": {"type": "string", "minLength": 1},
+        "role": {"enum": ["A", "A2", "B", "local"]},
+        "mode": {"enum": ["scored", "visual", "prepare", "prime", "restart", "localWarm", "prologue"]},
+        "package": {"$ref": "#/$defs/package"},
+        "startedUtc": {"$ref": "#/$defs/utc"},
+        "endedUtc": {"$ref": "#/$defs/utc"},
+        "pid": {"type": "integer", "minimum": 1},
+        "processStartUtc": {"$ref": "#/$defs/utc"},
+        "exitCode": {"type": "integer", "minimum": 0},
+        "cacheSeedSha256": {"$ref": "#/$defs/sha256"},
+        "cacheInstanceId": {"$ref": "#/$defs/uuid"},
+        "settings": {"$ref": "#/$defs/settings"},
+        "settingsSha256": {"$ref": "#/$defs/sha256"},
+        "toolset": {
+          "type": "object",
+          "properties": {
+            "recorderSha256": {"$ref": "#/$defs/sha256"},
+            "runtimeSha256": {"$ref": "#/$defs/sha256"},
+            "policySha256": {"$ref": "#/$defs/sha256"}
+          },
+          "required": ["recorderSha256", "runtimeSha256", "policySha256"],
+          "additionalProperties": false
+        },
+        "track": {
+          "type": "object",
+          "properties": {"name": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/sha256"}},
+          "required": ["name", "sha256"],
+          "additionalProperties": false
+        },
+        "passes": {"type": "array", "items": {"$ref": "#/$defs/schedule"}, "minItems": 0},
+        "telemetry": {"$ref": "#/$defs/telemetry"}
+      },
+      "required": [
+        "runId",
+        "role",
+        "mode",
+        "package",
+        "startedUtc",
+        "endedUtc",
+        "pid",
+        "processStartUtc",
+        "exitCode",
+        "cacheSeedSha256",
+        "cacheInstanceId",
+        "settings",
+        "settingsSha256",
+        "toolset",
+        "track",
+        "passes",
+        "telemetry"
+      ],
+      "additionalProperties": false
+    },
+    "review": {
+      "type": "object",
+      "properties": {
+        "reviewer": {"oneOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+        "reviewedUtc": {"oneOf": [{"$ref": "#/$defs/utc"}, {"type": "null"}]},
+        "decision": {"enum": ["pending", "approved", "defect"]},
+        "coverage": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+        "findings": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 0},
+        "bundleSha256": {"$ref": "#/$defs/sha256"},
+        "policySha256": {"$ref": "#/$defs/sha256"},
+        "subjects": {"type": "array", "items": {"$ref": "#/$defs/subject"}, "minItems": 2}
+      },
+      "required": ["reviewer", "reviewedUtc", "decision", "coverage", "findings", "bundleSha256", "policySha256", "subjects"],
+      "additionalProperties": false
+    },
+    "comparison": {
+      "type": "object",
+      "properties": {
+        "baseline": {"oneOf": [{"$ref": "#/$defs/subject"}, {"type": "null"}]},
+        "candidate": {"oneOf": [{"$ref": "#/$defs/subject"}, {"type": "null"}]},
+        "policySha256": {"$ref": "#/$defs/sha256"},
+        "reviewRef": {"oneOf": [{"$ref": "#/$defs/reference"}, {"type": "null"}]},
+        "legs": {"type": "array", "items": {"$ref": "#/$defs/leg"}, "minItems": 0},
+        "headlineDeltas": {"type": "array", "items": {"$ref": "#/$defs/headline"}, "minItems": 0}
+      },
+      "required": ["baseline", "candidate", "policySha256", "reviewRef", "legs", "headlineDeltas"],
+      "additionalProperties": false
+    },
+    "profileLock": {
+      "type": "object",
+      "properties": {
+        "name": {"enum": ["local", "1080q-60", "1080q-30", "720cpu-60", "4k-default-30"]},
+        "settings": {"$ref": "#/$defs/settings"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["name", "settings", "sha256"],
+      "additionalProperties": false
+    },
+    "releaseInput": {
+      "type": "object",
+      "properties": {
+        "package": {"$ref": "#/$defs/package"},
+        "profileLock": {"$ref": "#/$defs/profileLock"},
+        "build": {"$ref": "#/$defs/reference"},
+        "zip": {"$ref": "#/$defs/reference"},
+        "setup": {"$ref": "#/$defs/reference"},
+        "checksums": {"$ref": "#/$defs/reference"},
+        "prepare": {"$ref": "#/$defs/reference"},
+        "restarts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"prime": {"$ref": "#/$defs/reference"}, "restart": {"$ref": "#/$defs/reference"}},
+            "required": ["prime", "restart"],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        },
+        "comparisons": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 2},
+        "prologue": {"$ref": "#/$defs/reference"},
+        "reviews": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 1}
+      },
+      "required": ["package", "profileLock", "build", "zip", "setup", "checksums", "prepare", "restarts", "comparisons", "prologue", "reviews"],
+      "additionalProperties": false
+    },
+    "release": {
+      "type": "object",
+      "properties": {
+        "package": {"oneOf": [{"$ref": "#/$defs/package"}, {"type": "null"}]},
+        "inputSha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+        "mode": {"enum": ["release", "preflight"]},
+        "tests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "discovered": {"type": "integer", "minimum": 0},
+              "executed": {"type": "integer", "minimum": 0},
+              "failed": {"type": "integer", "minimum": 0}
+            },
+            "required": ["name", "discovered", "executed", "failed"],
+            "additionalProperties": false
+          },
+          "minItems": 0
+        }
+      },
+      "required": ["package", "inputSha256", "mode", "tests"],
+      "additionalProperties": false
+    },
+    "playtest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "operation": {"enum": ["stage"]},
+            "profileLock": {"oneOf": [{"$ref": "#/$defs/profileLock"}, {"type": "null"}]},
+            "transactionId": {"$ref": "#/$defs/uuid"},
+            "package": {"oneOf": [{"$ref": "#/$defs/package"}, {"type": "null"}]},
+            "configSha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+            "backup": {"oneOf": [{"$ref": "#/$defs/reference"}, {"type": "null"}]},
+            "prepare": {"oneOf": [{"$ref": "#/$defs/reference"}, {"type": "null"}]},
+            "localWarm": {"oneOf": [{"$ref": "#/$defs/reference"}, {"type": "null"}]},
+            "drain": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "present": {"type": "integer", "minimum": 0},
+                  "making": {"type": "integer", "minimum": 0},
+                  "pending_writes": {"type": "integer", "minimum": 0}
+                },
+                "required": ["present", "making", "pending_writes"],
+                "additionalProperties": false
+              },
+              "minItems": 0
+            },
+            "contention": {"type": "boolean"},
+            "rollback": {"enum": ["none", "restored", "failed"]}
+          },
+          "required": [
+            "operation",
+            "profileLock",
+            "transactionId",
+            "package",
+            "configSha256",
+            "backup",
+            "prepare",
+            "localWarm",
+            "drain",
+            "contention",
+            "rollback"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {"enum": ["restore"]},
+            "transactionId": {"$ref": "#/$defs/uuid"},
+            "configSha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+            "backup": {"oneOf": [{"$ref": "#/$defs/reference"}, {"type": "null"}]},
+            "rollback": {"enum": ["restored", "failed"]}
+          },
+          "required": ["operation", "transactionId", "configSha256", "backup", "rollback"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "producer": {
+      "type": "object",
+      "properties": {"revision": {"$ref": "#/$defs/revision"}, "toolSha256": {"$ref": "#/$defs/sha256"}},
+      "required": ["revision", "toolSha256"],
+      "additionalProperties": false
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "samples": {"type": "integer", "minimum": 0},
+        "count50": {"type": "integer", "minimum": 0},
+        "count100": {"type": "integer", "minimum": 0},
+        "cardRefused": {"type": "integer", "minimum": 0},
+        "pressure": {"type": "integer", "minimum": 0},
+        "seconds": {"type": "number", "minimum": 0},
+        "fps": {"type": "number", "minimum": 0},
+        "maximum": {"type": "number", "minimum": 0},
+        "p50": {"type": "number", "minimum": 0},
+        "p95": {"type": "number", "minimum": 0},
+        "p99": {"type": "number", "minimum": 0},
+        "p999": {"type": "number", "minimum": 0},
+        "h50": {"type": "number", "minimum": 0},
+        "h100": {"type": "number", "minimum": 0},
+        "rtPeak": {"type": "number", "minimum": 0},
+        "rtMedian": {"type": "number", "minimum": 0},
+        "bindPeak": {"type": "number", "minimum": 0},
+        "bindMedian": {"type": "number", "minimum": 0},
+        "descriptor": {"type": "number", "minimum": 0},
+        "lowSample": {"type": "boolean"}
+      },
+      "required": [
+        "samples",
+        "count50",
+        "count100",
+        "cardRefused",
+        "pressure",
+        "seconds",
+        "fps",
+        "maximum",
+        "p50",
+        "p95",
+        "p99",
+        "p999",
+        "h50",
+        "h100",
+        "rtPeak",
+        "rtMedian",
+        "bindPeak",
+        "bindMedian",
+        "descriptor",
+        "lowSample"
+      ],
+      "additionalProperties": false
+    },
+    "changes": {
+      "type": "object",
+      "properties": {
+        "h50": {"type": "number"},
+        "h100": {"type": "number"},
+        "p95": {"type": "number"},
+        "p99": {"type": "number"},
+        "p999": {"type": "number"},
+        "fpsDrop": {"type": "number"},
+        "rtPeak": {"type": "number"},
+        "rtMedian": {"type": "number"},
+        "bindPeak": {"type": "number"},
+        "bindMedian": {"type": "number"},
+        "descriptor": {"type": "number"}
+      },
+      "required": ["h50", "h100", "p95", "p99", "p999", "fpsDrop", "rtPeak", "rtMedian", "bindPeak", "bindMedian", "descriptor"],
+      "additionalProperties": false
+    },
+    "headline": {
+      "type": "object",
+      "properties": {
+        "route": {"type": "string", "minLength": 1},
+        "baseline": {"$ref": "#/$defs/metrics"},
+        "candidate": {"$ref": "#/$defs/metrics"},
+        "delta": {"$ref": "#/$defs/changes"}
+      },
+      "required": ["route", "baseline", "candidate", "delta"],
+      "additionalProperties": false
+    },
+    "diagnostic": {
+      "type": "object",
+      "properties": {
+        "diagnosticOnly": {"const": true},
+        "route": {"type": "string", "minLength": 1},
+        "baseline": {"$ref": "#/$defs/metrics"},
+        "candidate": {"$ref": "#/$defs/metrics"},
+        "delta": {"$ref": "#/$defs/changes"}
+      },
+      "required": ["diagnosticOnly", "route", "baseline", "candidate", "delta"],
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {"type": "integer", "const": 1},
+        "kind": {"const": "run"},
+        "id": {"$ref": "#/$defs/uuid"},
+        "createdUtc": {"$ref": "#/$defs/utc"},
+        "producer": {"$ref": "#/$defs/producer"},
+        "artifacts": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 0},
+        "payload": {"$ref": "#/$defs/run"}
+      },
+      "required": ["schemaVersion", "kind", "id", "createdUtc", "producer", "artifacts", "payload"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {"type": "integer", "const": 1},
+        "kind": {"const": "review"},
+        "id": {"$ref": "#/$defs/uuid"},
+        "createdUtc": {"$ref": "#/$defs/utc"},
+        "producer": {"$ref": "#/$defs/producer"},
+        "artifacts": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 0},
+        "payload": {"$ref": "#/$defs/review"}
+      },
+      "required": ["schemaVersion", "kind", "id", "createdUtc", "producer", "artifacts", "payload"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {"type": "integer", "const": 1},
+        "kind": {"const": "releaseInput"},
+        "id": {"$ref": "#/$defs/uuid"},
+        "createdUtc": {"$ref": "#/$defs/utc"},
+        "producer": {"$ref": "#/$defs/producer"},
+        "artifacts": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 0},
+        "payload": {"$ref": "#/$defs/releaseInput"}
+      },
+      "required": ["schemaVersion", "kind", "id", "createdUtc", "producer", "artifacts", "payload"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {"type": "integer", "const": 1},
+        "kind": {"const": "comparison"},
+        "id": {"$ref": "#/$defs/uuid"},
+        "createdUtc": {"$ref": "#/$defs/utc"},
+        "producer": {"$ref": "#/$defs/producer"},
+        "artifacts": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 0},
+        "payload": {"$ref": "#/$defs/comparison"},
+        "verdict": {"enum": ["INVALID", "REGRESSION", "REVIEW REQUIRED", "PASS"]},
+        "exitCode": {"enum": [0, 1, 2, 3]},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}, "minItems": 1},
+        "reasons": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 0},
+        "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}, "minItems": 0}
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "createdUtc",
+        "producer",
+        "artifacts",
+        "payload",
+        "verdict",
+        "exitCode",
+        "checks",
+        "reasons",
+        "diagnostics"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {"type": "integer", "const": 1},
+        "kind": {"const": "release"},
+        "id": {"$ref": "#/$defs/uuid"},
+        "createdUtc": {"$ref": "#/$defs/utc"},
+        "producer": {"$ref": "#/$defs/producer"},
+        "artifacts": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 0},
+        "payload": {"$ref": "#/$defs/release"},
+        "verdict": {"enum": ["INVALID", "REGRESSION", "REVIEW REQUIRED", "PASS"]},
+        "exitCode": {"enum": [0, 1, 2, 3]},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}, "minItems": 1},
+        "reasons": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 0},
+        "diagnostics": {"type": "array", "items": {"type": "object"}, "minItems": 0}
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "createdUtc",
+        "producer",
+        "artifacts",
+        "payload",
+        "verdict",
+        "exitCode",
+        "checks",
+        "reasons",
+        "diagnostics"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {"type": "integer", "const": 1},
+        "kind": {"const": "playtest"},
+        "id": {"$ref": "#/$defs/uuid"},
+        "createdUtc": {"$ref": "#/$defs/utc"},
+        "producer": {"$ref": "#/$defs/producer"},
+        "artifacts": {"type": "array", "items": {"$ref": "#/$defs/reference"}, "minItems": 0},
+        "payload": {"$ref": "#/$defs/playtest"},
+        "verdict": {"enum": ["INVALID", "REGRESSION", "REVIEW REQUIRED", "PASS"]},
+        "exitCode": {"enum": [0, 1, 2, 3]},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}, "minItems": 1},
+        "reasons": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 0},
+        "diagnostics": {"type": "array", "items": {"type": "object"}, "minItems": 0}
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "id",
+        "createdUtc",
+        "producer",
+        "artifacts",
+        "payload",
+        "verdict",
+        "exitCode",
+        "checks",
+        "reasons",
+        "diagnostics"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

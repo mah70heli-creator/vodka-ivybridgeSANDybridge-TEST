@@ -34,14 +34,14 @@
 //! no memory of the title's behind these addresses to fall back on.
 //! In diagnostics builds the water's samplers and the query step judge the
 //! buffers they read (`larp_gpu::copyback` `check`); in a release build
-//! no reader is detoured.
+//! only the optional photo layout correction hooks CPU readers.
 
 use std::sync::OnceLock;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use larp_game::hooks::{CopyBack, Function};
+use larp_game::hooks::{CallSite, CopyBack, Function};
 use larp_hle::copyback::buffers::{self, Case};
 
 /// The table of the build and where the image is.
@@ -366,6 +366,91 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
     0
 }
 
+// All three readers must agree. A partially installed group keeps calling
+// the original initializer without changing any fields.
+static PHOTO_LAYOUTS: AtomicBool = AtomicBool::new(false);
+
+fn install_photo_layouts<E: std::fmt::Display>(
+    sites: &[CallSite; 3],
+    matches: impl Fn(&CallSite) -> bool,
+    mut install: impl FnMut(&CallSite) -> Result<(), E>,
+    enabled: &AtomicBool,
+) {
+    if let Some(site) = sites.iter().find(|site| !matches(site)) {
+        tracing::warn!(
+            rva = site.rva,
+            "photo layout call mismatch, skipping pitch correction"
+        );
+        return;
+    }
+    for site in sites {
+        if let Err(error) = install(site) {
+            tracing::warn!(rva = site.rva, %error, "photo layout hook failed, pitch correction inactive");
+            return;
+        }
+    }
+    enabled.store(true, Ordering::Release);
+}
+
+extern "system" fn linear_layout_init(layout: u64, desc: u64) -> u64 {
+    let t = at();
+    // SAFETY: the three verified sites call this two-argument initializer
+    // on the reader's stack layout and the descriptor of its live item.
+    unsafe {
+        let original: extern "system" fn(u64, u64) -> u64 =
+            std::mem::transmute(t.f(t.c.calls.linear_layout_init));
+        init_photo_layout(
+            layout,
+            desc,
+            |a, b| original(a, b),
+            &PHOTO_LAYOUTS,
+            buffers::item_pitch_and_rows,
+        )
+    }
+}
+
+/// # Safety
+/// The original must accept these arguments. At the photo export, JPEG
+/// and thumbnail sites the caller owns the item through its last pixel
+/// read. The lookup only snapshots metadata, it cannot extend that lifetime.
+unsafe fn init_photo_layout(
+    layout: u64,
+    desc: u64,
+    original: impl FnOnce(u64, u64) -> u64,
+    enabled: &AtomicBool,
+    lookup: impl FnOnce(usize) -> Option<(u32, u32)>,
+) -> u64 {
+    let result = original(layout, desc);
+    let (layout, desc) = (layout as usize, desc as usize);
+    if !enabled.load(Ordering::Acquire)
+        || layout == 0
+        || desc <= 8
+        || layout.checked_add(0x23).is_none()
+        || desc.checked_add(0x4F).is_none()
+    {
+        return result;
+    }
+    // SAFETY: desc = item + 8. The block at item + 0x18 must still match
+    // the destination at +0x50, cleared by free_copy_dest even if a stale
+    // descriptor's address has since been reused for a different block.
+    unsafe {
+        let block = get::<usize>(desc + 0x10);
+        if block == 0 || block != get::<usize>(desc + 0x48) {
+            return result;
+        }
+        if let Some((pitch, rows)) = lookup(block)
+            && let Some((row, slice)) =
+                buffers::linear_layout_pitches(get(layout + 0x18), get(layout + 0x20), pitch, rows)
+        {
+            for offset in [0x08, 0x18] {
+                put(layout + offset, row);
+                put(layout + offset + 4, slice);
+            }
+        }
+    }
+    result
+}
+
 /// Whether an item of a card-written texture was said.
 static ITEM_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -586,5 +671,126 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             }
         }
     }
+    install_photo_layouts(
+        &c.linear_layout_inits,
+        // SAFETY: the image hash matched and the table names five-byte calls in it.
+        |site| unsafe { get::<[u8; 5]>(base + site.rva) == site.bytes },
+        // SAFETY: all three calls matched, the image is not running yet,
+        // and the replacement has the original initializer's signature.
+        |site| unsafe {
+            larp_loader::call_site(base + site.rva, &site.bytes, linear_layout_init as *const () as usize)
+        },
+        &PHOTO_LAYOUTS,
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photo_hooks_require_the_supported_image_and_all_three_calls() {
+        assert!(install("unsupported", 0).is_err());
+        let sites = [0, 1, 2].map(|rva| CallSite { rva, bytes: [0; 5] });
+        for fail in 0..3 {
+            let enabled = AtomicBool::new(false);
+            install_photo_layouts::<&str>(
+                &sites,
+                |site| site.rva != fail,
+                |_| unreachable!(),
+                &enabled,
+            );
+            assert!(!enabled.load(Ordering::Relaxed));
+        }
+        for fail in 0..=3 {
+            let enabled = AtomicBool::new(false);
+            let mut tried = Vec::new();
+            install_photo_layouts(
+                &sites,
+                |_| true,
+                |site| {
+                    assert!(!enabled.load(Ordering::Relaxed));
+                    tried.push(site.rva);
+                    if site.rva == fail {
+                        Err("failed")
+                    } else {
+                        Ok(())
+                    }
+                },
+                &enabled,
+            );
+            assert_eq!(tried, &([0, 1, 2])[..(fail + 1).min(3)]);
+            assert_eq!(enabled.load(Ordering::Acquire), fail == 3);
+        }
+    }
+
+    #[test]
+    fn photo_readers_change_only_the_two_pitch_pairs_after_initialization() {
+        for (enabled, destination, metadata, adjust) in [
+            (false, 17, Some((3584, 536)), false),
+            (true, 0, Some((3584, 536)), false),
+            (true, 19, Some((3584, 536)), false),
+            (true, 17, None, false),
+            (true, 17, Some((3456, 536)), false),
+            (true, 17, Some((3584, 536)), true),
+        ] {
+            let mut item = [0usize; 11];
+            item[3] = 17;
+            item[10] = destination;
+            let before = item;
+            let desc = item.as_ptr() as u64 + 8;
+            let mut fields = [0xA5A5_A5A5u32; 12];
+            let layout = fields.as_mut_ptr() as u64;
+            let mut expected = fields;
+            expected[6] = 3456;
+            expected[8] = 536;
+            let mut calls = 0;
+            // SAFETY: live item and layout cover every accessed offset.
+            let value = unsafe {
+                init_photo_layout(
+                    layout,
+                    desc,
+                    |a, b| {
+                        calls += 1;
+                        assert_eq!((a, b), (layout, desc));
+                        put(a as usize + 0x18, 3456u32);
+                        put(a as usize + 0x20, 536u32);
+                        0xFEDC_BA98_7654_3210
+                    },
+                    &AtomicBool::new(enabled),
+                    |block| {
+                        assert!(enabled && destination == 17);
+                        assert_eq!(block, 17);
+                        metadata
+                    },
+                )
+            };
+            if adjust {
+                expected[2..4].copy_from_slice(&[3584, 1_921_024]);
+                expected[6..8].copy_from_slice(&[3584, 1_921_024]);
+            }
+            assert_eq!(calls, 1);
+            assert_eq!(value, 0xFEDC_BA98_7654_3210);
+            assert_eq!(fields, expected);
+            assert_eq!(item, before);
+        }
+    }
+
+    #[test]
+    fn missing_or_overflowing_photo_arguments_only_forward() {
+        for (a, b) in [(0, 16), (16, 0), (16, 8), (u64::MAX, 16), (16, u64::MAX)] {
+            // SAFETY: the fake original ignores pointers and no access is valid.
+            let out = unsafe {
+                init_photo_layout(
+                    a,
+                    b,
+                    |x, y| x ^ y,
+                    &AtomicBool::new(true),
+                    |_| unreachable!(),
+                )
+            };
+            assert_eq!(out, a ^ b);
+        }
+    }
 }

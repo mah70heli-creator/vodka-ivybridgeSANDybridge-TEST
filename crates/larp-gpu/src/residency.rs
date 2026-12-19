@@ -48,6 +48,14 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// [`settle`], queue waits put by [`gate`].
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Run totals only. Gate time includes any CPU fallback. Never add it
+/// to CPU fence waits, which also include waits outside gate in settle.
+static TIMING: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const T_CPU_WAIT_US: usize = 0;
+const T_GATE_US: usize = 1;
+const T_GATE_BUSY: usize = 2;
+const T_PEAK_PENDING: usize = 3;
+
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -119,6 +127,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         waited: Vec::new(),
     });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
+    TIMING[T_PEAK_PENDING].fetch_max(p.pending.len() as u64, Ordering::Relaxed);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -154,28 +163,45 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
     unsafe { queue.ExecuteCommandLists(lists) };
 }
 
+// A failed queue wait must remain retryable and keep the fence alive until
+// the CPU fallback runs outside the paging lock.
+fn wait_once<F: Clone, E>(
+    waited: &mut Vec<usize>, key: usize, fence: &F, value: u64,
+    fallback: &mut Vec<(F, u64)>, submit: impl FnOnce() -> Result<(), E>,
+) -> Result<bool, E> {
+    if waited.contains(&key) {
+        return Ok(false);
+    }
+    if let Err(error) = submit() {
+        fallback.push((fence.clone(), value));
+        return Err(error);
+    }
+    waited.push(key);
+    Ok(true)
+}
+
 fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
+    let started = std::time::Instant::now();
+    TIMING[T_GATE_BUSY].fetch_add(1, Ordering::Relaxed);
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
     prune(&mut p, &mut retired);
     let mut fallback = Vec::new();
     for e in &mut p.pending {
-        if e.waited.contains(&key) {
-            continue;
-        }
-        // SAFETY: our queue and a fence of ours.
-        match unsafe { queue.Wait(&e.fence, e.value) } {
-            Ok(()) => {
-                e.waited.push(key);
+        let submit = || {
+            // SAFETY: our queue and a fence of ours.
+            unsafe { queue.Wait(&e.fence, e.value) }
+        };
+        match wait_once(&mut e.waited, key, &e.fence, e.value, &mut fallback, submit) {
+            Ok(true) => {
                 ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
             }
+            Ok(false) => {}
             Err(err) => {
-                // Never submit a reference to memory that is still being paged in.
-                fallback.push((e.fence.clone(), e.value));
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
                     tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
@@ -187,6 +213,7 @@ fn gate(queue: &ID3D12CommandQueue) {
     for (fence, value) in fallback {
         wait_for(&fence, value);
     }
+    record_elapsed(&TIMING, T_GATE_US, started.elapsed(), crate::host::note_hitch_us);
 }
 
 /// Before a view of `resource` is written where a list already sent may
@@ -214,6 +241,20 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
+    let started = std::time::Instant::now();
+    wait_for_untimed(fence, value);
+    record_elapsed(&TIMING, T_CPU_WAIT_US, started.elapsed(), crate::host::note_hitch_us);
+}
+
+fn record_elapsed(timing: &[AtomicU64; 4], slot: usize, elapsed: std::time::Duration, note: impl FnOnce(usize, u64)) {
+    let us = elapsed.as_micros() as u64;
+    timing[slot].fetch_add(us, Ordering::Relaxed);
+    if slot == T_CPU_WAIT_US {
+        note(crate::host::HITCH_RESIDENCY, us);
+    }
+}
+
+fn wait_for_untimed(fence: &ID3D12Fence, value: u64) {
     // SAFETY: a null event waits synchronously. On failure, poll until
     // completion or device removal (GetCompletedValue returns u64::MAX).
     unsafe {
@@ -232,4 +273,43 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+/// Instrumentation for the line of `crate::made`: microseconds the CPU
+/// blocked on residency, microseconds inside [`gate`], [`gate`] calls that
+/// found paging pending, and the most textures pending at once.
+pub(crate) fn timing_counts() -> [u64; 4] {
+    TIMING.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_queue_wait_keeps_fallback_and_only_deduplicates_success() {
+        let mut waited = Vec::new();
+        let mut fallback = Vec::new();
+        let mut submit = |key, result| wait_once(&mut waited, key, &42, 7, &mut fallback, || result);
+        assert_eq!(submit(1, Err(-1)), Err(-1));
+        assert_eq!(submit(1, Ok(())), Ok(true));
+        assert_eq!(submit(1, Err(-2)), Ok(false));
+        assert_eq!(submit(2, Ok(())), Ok(true));
+        assert_eq!(waited, [1, 2]);
+        assert_eq!(fallback, [(42, 7)]);
+    }
+
+    #[test]
+    fn inclusive_gate_never_double_charges_the_fallback_to_a_hitch() {
+        use std::time::Duration;
+        let timing = [const { AtomicU64::new(0) }; 4];
+        let mut charges = Vec::new();
+        let mut note = |slot, us| charges.push((slot, us));
+        record_elapsed(&timing, T_CPU_WAIT_US, Duration::from_micros(5000), &mut note);
+        record_elapsed(&timing, T_GATE_US, Duration::from_micros(5200), &mut note);
+        record_elapsed(&timing, T_CPU_WAIT_US, Duration::from_micros(300), &mut note);
+        assert_eq!(timing[T_GATE_US].load(Ordering::Relaxed), 5200);
+        assert_eq!(timing[T_CPU_WAIT_US].load(Ordering::Relaxed), 5300);
+        assert_eq!(charges, [(crate::host::HITCH_RESIDENCY, 5000), (crate::host::HITCH_RESIDENCY, 300)]);
+    }
 }

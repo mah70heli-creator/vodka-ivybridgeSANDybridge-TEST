@@ -401,7 +401,7 @@ struct Setup
     float g750;                      // v40
     float wave_k;                    // v52
     float j49, j50, j51, j53;        // v49, v50, v51, v53
-    uint fx, fy;                     // v31, v35
+    uint2 cellBegin, cellEnd;
     bool below;                      // v128 18/19: -cbB1c0[0xc8] >= level
     // uniform values
     float sun_r, sun_g, sun_b;       // s74, s75, s82
@@ -894,8 +894,13 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.casc3 = casc == 3;                                          // 0x11f4
     k.f3c3 = s36 == 3.0f;                                         // 0x136c
     k.f778 = k.s778 > 0.0f;                                       // 0x1380
-    k.fx = uint(lmul(c1d0.x, k.u));                               // 0x1360, 0x1394 v31
-    k.fy = uint(lmul(c1d0.y, k.v));                               // 0x1364, 0x1388 v35
+    // Adapted from larp-more-better (GPL-3.0-or-later), #90. Adjacent groups
+    // round the same boundary, independent of which pixel wins the depth vote.
+    precise float2 groupUV = float2(cbv_f(b1e0, 0x28u), cbv_f(b1e0, 0x2cu)) * 8.0f;
+    precise float2 begin = saturate(float2(gid.xy) * groupUV) * c1d0 + 0.5f;
+    precise float2 end = saturate(float2(gid.xy + 1u) * groupUV) * c1d0 + 0.5f;
+    k.cellBegin = uint2(floor(begin));
+    k.cellEnd = uint2(floor(end));
     k.wave_k = sat(lmul(k.c760.x, wk));                           // 0x138c v52
     k.ph_da = mad(asfloat(0x3e0e9a52u), k.s72c, -p48);            // 0x1398 v54
     return k;
@@ -1702,7 +1707,7 @@ int slice_of(float t)
 }
 
 // The chosen lane's stores of the averages into slices lo..min(hi + 1, 67) (0x41ec-0x4270 and the two after).
-void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint fx, uint fy)
+void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count)
 {
     int top = min(hi1 + 1, 67);
     if (lo > top) return;
@@ -1711,12 +1716,13 @@ void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint fx
     P float3 aT = float3(lmul(sumT.x, r), lmul(sumT.y, r), lmul(sumT.z, r));
     RWTexture3D<float4> v120 = ResourceDescriptorHeap[sB_120];
     RWTexture3D<float4> v140 = ResourceDescriptorHeap[sB_140];
-    int z = lo;
-    for (;;) {                                                    // at most 68 slices
-        v120[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
-        v140[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
-        if (z >= top) break;
-        z++;
+    for (uint y = K.cellBegin.y; y < K.cellEnd.y; ++y) {
+        for (uint x = K.cellBegin.x; x < K.cellEnd.x; ++x) {
+            for (int z = lo; z <= top; ++z) {
+                v120[uint3(x, y, uint(z))] = float4(aS, 0.0f);
+                v140[uint3(x, y, uint(z))] = float4(aT, 0.0f);
+            }
+        }
     }
 }
 
@@ -2227,14 +2233,14 @@ void run_copy(bool inc, uint lx, uint ly)
 
         // 0x3eac-0x415c: the sums over the samples that took the step; 0x4160-0x4270: the chosen lane's slices.
         Sums m = meet_sums(alive, Sn, Tn);
-        if (alive && chosen) store_slices(slice_of(a0), slice_of(a1), m.S, m.T, m.n, K.fx, K.fy);
+        if (alive && chosen) store_slices(slice_of(a0), slice_of(a1), m.S, m.T, m.n);
         if (alive) { S = Sn; T = Tn; }
     }
 
     // 0x42ac-0x4698: the samples that left the march: their sums, and the chosen lane's slices from its last pass.
     if (meet_any(exited)) {
         Sums m = meet_sums(exited, S, T);
-        if (exited && chosen) store_slices(slice_of(a0x), slice_of(lmul(asfloat(0x3e7851ebu), e1x)), m.S, m.T, m.n, K.fx, K.fy);
+        if (exited && chosen) store_slices(slice_of(a0x), slice_of(lmul(asfloat(0x3e7851ebu), e1x)), m.S, m.T, m.n);
     }
 
     // 0x46bc-0x4af4: what lies past the march, over all the copy's lanes, and the chosen lane's slices.
@@ -2251,7 +2257,7 @@ void run_copy(bool inc, uint lx, uint ly)
         Sums m = meet_sums(inc, S, T);
         if (chosen) {
             P float far = asfloat(0x437a0000u) + K.dist;          // 0x49f0
-            store_slices(slice_of(K.dist), slice_of(far), m.S, m.T, m.n, K.fx, K.fy);
+            store_slices(slice_of(K.dist), slice_of(far), m.S, m.T, m.n);
         }
     }
 

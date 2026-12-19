@@ -4,7 +4,7 @@ use std::sync::atomic::{
     AtomicBool,
     Ordering::{Acquire, Release},
 };
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::Retired;
 
@@ -50,6 +50,23 @@ pub(super) fn capture<T: 'static>(object: T) -> Option<T> {
     object
 }
 
+impl super::Host {
+    /// All the sweep's shadows wait for the same tag. Keep their existing
+    /// vector as one captured object. Like individual shadows, it drops at
+    /// burial and never enters the raw D3D12 resource reaper.
+    pub(crate) fn retire_idle_shadows(shadows: Vec<Arc<crate::shadow::Shadow>>) {
+        retire_idle_batch(shadows, super::retire);
+    }
+}
+
+fn retire_idle_batch<T: Send + Sync + 'static>(shadows: Vec<Arc<T>>, retire: impl FnMut(Arc<T>)) {
+    // Outside a captured sweep, preserve each object's normal fence check,
+    // retirement count and target-view invalidation.
+    if let Some(shadows) = capture(shadows) {
+        shadows.into_iter().for_each(retire);
+    }
+}
+
 /// Runs under the submission lock. The sweep's own idle and reference
 /// checks still apply. After unlinking the objects, keep them alive behind
 /// the current flights and the extra submission lag.
@@ -83,4 +100,31 @@ pub(super) fn bury(finished: u64) {
         due
     };
     super::drop_retired(due.into_iter().flat_map(|batch| batch.objects));
+}
+
+#[cfg(test)]
+mod idle_sweep_tests {
+    use super::*;
+
+    #[test]
+    fn one_capture_keeps_every_window_alive_until_burial() {
+        let windows = vec![Arc::new(1), Arc::new(2)];
+        let weak: Vec<_> = windows.iter().map(Arc::downgrade).collect();
+        SWEEP_RETIRED.with(|slot| {
+            assert!(slot.replace(Some(Vec::new())).is_none());
+            retire_idle_batch(windows, |_| panic!("bypassed sweep capture"));
+            let captured = slot.take().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert!(weak.iter().all(|w| w.strong_count() == 1));
+            drop(captured);
+            assert!(weak.iter().all(|w| w.strong_count() == 0));
+        });
+    }
+
+    #[test]
+    fn uncaptured_sweep_retires_each_window_normally() {
+        let mut retired = Vec::new();
+        retire_idle_batch(vec![Arc::new(1), Arc::new(2)], |window| retired.push(*window));
+        assert_eq!(retired, [1, 2]);
+    }
 }

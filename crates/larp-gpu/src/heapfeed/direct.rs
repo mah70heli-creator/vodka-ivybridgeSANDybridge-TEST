@@ -1,4 +1,4 @@
-//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
+//! `LARP_HEAP_DIRECT` (automatic; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
@@ -59,16 +59,22 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
+/// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off because
+/// the parallel `written_sharded` path measured higher mean/1%-low FPS and
+/// lower P95/P99 latency on 6C/12T CPU-bound city runs. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+    *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+}
+
+fn requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("auto")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
     })
 }
 
@@ -368,7 +374,7 @@ pub(super) fn line(frames: f64) {
     }
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
+        "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
@@ -384,6 +390,22 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {
+        let marks = Marks::new(2 * SPAN);
+        marks.sent([(0, (2 * SPAN) as u64)].into_iter(), 0);
+        let at = SPAN - 6;
+        let mut len = 5u64;
+        marks.queued(at, at + len as usize);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::InPlace);
+        let offset = super::super::extend_staged(at as u64, &mut len, 16, (SPAN - 2) as u64, 3, |a, b| marks.queued(a, b));
+        assert_eq!((offset, len), (Some(4), 7));
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::CopyPending);
+        marks.sent([(at as u64, len)].into_iter(), 5);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 5), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 5, 5), Verdict::InPlace);
+    }
 
     #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {
@@ -493,6 +515,17 @@ mod tests {
             }
         }
         assert!(seen_by_waiting_call > 0);
+    }
+
+    #[test]
+    fn direct_is_opt_in_by_default() {
+        assert!(!super::requested(None));
+        for value in ["auto", "1", "on", " TRUE "] {
+            assert!(super::requested(Some(value)), "{value}");
+        }
+        for value in ["0", "off", " false ", "OFF", "unknown"] {
+            assert!(!super::requested(Some(value)), "{value}");
+        }
     }
 
     #[test]

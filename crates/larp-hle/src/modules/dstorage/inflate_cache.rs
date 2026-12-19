@@ -1,8 +1,8 @@
 //! Short-lived working set for ordinary zlib requests. Changing the camera can
 //! repeatedly request the same compressed blocks, even when the file data is
-//! already in the OS cache. BCPack uses the separate persistent store.
-use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
-use std::borrow::Cow;
+//! already in the OS cache. Probe this before the persistent store.
+use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -44,7 +44,7 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
             return;
@@ -61,12 +61,77 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                // If reserving the retirement list failed, fall back to the
+                // original eviction without growing the list under the lock.
+                if retired.len() < retired.capacity() {
+                    retired.push(old);
+                }
             }
         }
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
     }
+}
+
+thread_local! {
+    static RETIRED: RefCell<Vec<Arc<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+}
+
+// Reserve before locking. At most one full shard can be retired per insert.
+// The caller retains the new value even if a concurrent miss won the race.
+fn insert_and_collect(
+    bucket: &Mutex<Shard>,
+    key: Key,
+    decoded: &Arc<Vec<u8>>,
+    limit: usize,
+    retired: &mut Vec<Arc<Vec<u8>>>,
+) {
+    debug_assert!(retired.is_empty());
+    let _ = retired.try_reserve_exact(MAX_ENTRIES);
+    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+}
+
+fn allocate_output(
+    request: &Request,
+    mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+    release: impl FnOnce(),
+) -> Result<Vec<u8>, HRESULT> {
+    let size = request.destination_size as usize;
+    let mut data = Vec::new();
+    if reserve(&mut data, size).is_err() {
+        release();
+        reserve(&mut data, size).map_err(|_| {
+            super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+        })?;
+    }
+    Ok(data)
+}
+
+fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), HRESULT> {
+    let _zone = larp_tracy::zone!("dstorage: inflate");
+    super::stats::timed(super::Phase::Inflate, || {
+        debug_assert!(data.is_empty());
+        if super::use_libdeflate()
+            && let Some(result) = super::DECOMP.with_borrow_mut(|slot| {
+                let decoder = slot.as_mut()?;
+                Some(decoder.zlib_uninit(source, &mut data.spare_capacity_mut()[..size]))
+            })
+        {
+            let written = result.map_err(|_| super::INVALID_DATA)?;
+            assert!(written <= size);
+            // SAFETY: libdeflate verified the stream and initialized this
+            // prefix of the reserved storage. Never expose the unused tail.
+            unsafe { data.set_len(written) };
+            return Ok(());
+        }
+        // zlib-rs requires initialized storage. Also use it if libdeflate
+        // couldn't allocate a decompressor on this worker.
+        data.resize(size, 0);
+        let result = super::inflate_zlib(source, data);
+        data.truncate(result.unwrap_or(0));
+        result.map(|_| ()).map_err(|_| super::INVALID_DATA)
+    })
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
@@ -95,8 +160,23 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
+/// Give back disposable decoded blocks under resource pressure. In-flight
+/// copies own their Arcs. Drop each shard outside its lock, before the next.
+#[cold]
+pub(super) fn release_decoded() {
+    if let Some(shards) = CACHE.get() {
+        for shard in shards {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::take(&mut *guard);
+            drop(guard);
+            drop(old);
+        }
+    }
+}
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {
@@ -135,41 +215,59 @@ fn count(hit: bool, size: usize, memory: bool) {
     }
 }
 
-pub(super) enum Entry {
+pub(super) enum Entry<'a> {
     Decoded(Arc<Vec<u8>>),
-    Replay(Cow<'static, [u8]>),
+    Uncached(Scratch),
+    Replay(SourceBytes<'a>),
 }
 
-impl Entry {
-    pub(super) fn fill(self, request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
-        match self {
-            Self::Decoded(bytes) => {
-                out[..bytes.len()].copy_from_slice(&bytes);
-                Ok(bytes.len())
+impl Entry<'_> {
+    pub(super) fn fill(&self, request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
+        let bytes: &[u8] = match self {
+            Self::Decoded(bytes) => bytes,
+            Self::Uncached(bytes) => bytes,
+            Self::Replay(source) => {
+                // A changed reread can succeed with a shorter stream. Replay
+                // only on final failure, or the bad stream can taint the tail
+                // of a successful request. Recovery copies only verified bytes.
+                return recover(request, source, out).or_else(|why| {
+                    super::inflate(source, out).map_err(|hr| {
+                        super::fail_with_read(request, hr, &format!("zlib ({why})"), Some(source.len()))
+                    })
+                });
             }
-            Self::Replay(source) => super::unpack(request, 0, None, &source, out),
-        }
+        };
+        out[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
     }
 }
+
+pub(super) enum Lookup {
+    Hit(Arc<Vec<u8>>),
+    Miss(Miss),
+    Direct,
+}
+
+// None still needs private scratch for replay, but won't populate the cache.
+pub(super) struct Miss(Option<(Key, usize)>);
 
 /// File reads are stable for the life of the open, read-only, FILE_SHARE_READ
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
-pub(super) fn serve(request: &Request) -> Option<Result<Entry, HRESULT>> {
-    serve_with_limit(request, budget())
+pub(super) fn lookup(request: &Request) -> Lookup {
+    lookup_with_limit(request, budget())
 }
 
-fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRESULT>> {
+fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
-        return None;
+        return Lookup::Direct;
     }
     let size = request.destination_size;
-    if !(4096..=MAX_RECORD_BYTES).contains(&(size as usize))
-        || size as usize > limit
-        || request.source_size == 0
-        || request.source.is_null()
-    {
-        return None;
+    if size as usize > MAX_RECORD_BYTES || request.source_size == 0 || request.source.is_null() {
+        return Lookup::Direct;
+    }
+    if size < 4096 || size as usize > limit {
+        return Lookup::Miss(Miss(None));
     }
     let memory = request.options & MEMORY_SOURCE != 0;
     let source = if memory {
@@ -191,34 +289,125 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
     let bucket = shard(&key);
     let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
     count(hit.is_some(), size as usize, memory);
-    if let Some(data) = hit {
-        return Some(Ok(Entry::Decoded(data)));
+    match hit {
+        Some(data) => Lookup::Hit(data),
+        None => Lookup::Miss(Miss(Some((key, limit)))),
     }
-    // No lock held during I/O, decoding or copying to the title. Cache only
-    // successful results, and never remember uninitialised destination tails.
-    Some((|| {
-        let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
-        // #820/#827: a decoder may have written part of a block when it
-        // fails, with no reliable byte count. Replay the *same* source in
-        // into_destination so the title sees those writes and the GPU is
-        // notified. Only that path retries the archive and reports failures.
-        let Ok(n) = super::inflate(&compressed, &mut data) else {
-            return Ok(Entry::Replay(compressed));
-        };
-        data.truncate(n);
-
-        let decoded = Arc::new(data);
-        bucket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
-        Ok(Entry::Decoded(decoded))
-    })())
 }
 
-/// Failed plain file reads only. Use the original handle for the retry,
-/// independently of the decoded cache. Never extend a borrowed memory span.
+impl Miss {
+    /// Promote a verified disk hit using the same key, admission limits and
+    /// retirement path as a fresh inflate. A failed copy is just a cache miss.
+    pub(super) fn remember_stored(self, bytes: &[u8]) {
+        let Some((key, limit)) = self.0 else { return };
+        let size = key.size as usize;
+        let mut data = Vec::new();
+        if bytes.len() > size || data.try_reserve_exact(size).is_err() {
+            return;
+        }
+        data.extend_from_slice(bytes);
+        Self::remember(key, limit, data);
+    }
+
+    // No lock held during I/O, decoding or copying to the title. Cache only
+    // successful results, and never remember uninitialised destination tails.
+    pub(super) fn serve<'a>(self, request: &Request, compressed: SourceBytes<'a>) -> Result<Entry<'a>, HRESULT> {
+        let size = request.destination_size as usize;
+        let Some((key, limit)) = self.0 else {
+            // Keep retryable decodes private even with the cache disabled. A
+            // decoder can write past its returned prefix on padded input.
+            let mut data = Scratch::intermediate(size).map_err(|_| {
+                super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+            })?;
+            let Ok(n) = super::inflate(&compressed, &mut data) else {
+                return Ok(Entry::Replay(compressed));
+            };
+            data.truncate(n);
+            return Ok(Entry::Uncached(data));
+        };
+        let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
+        // #820/#827: a decoder may have written part of a block when it
+        // fails, with no reliable byte count. Keep the same source alive
+        // through recovery and any final replay inside into_destination.
+        if inflate_uninit(&compressed, &mut data, size).is_err() {
+            return Ok(Entry::Replay(compressed));
+        }
+
+        Ok(Entry::Decoded(Self::remember(key, limit, data)))
+    }
+
+    fn remember(key: Key, limit: usize, data: Vec<u8>) -> Arc<Vec<u8>> {
+        let decoded = Arc::new(data);
+        RETIRED.with_borrow_mut(|retired| {
+            insert_and_collect(shard(&key), key, &decoded, limit, retired);
+            retired.clear();
+        });
+        decoded
+    }
+}
+
+// A second buffered read can see the same bad file-cache page. Reopen the
+// same file object for direct I/O only after a failed decode.
+#[cold]
+fn reopen_uncached(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
+
+    // SAFETY: the request keeps the original handle live throughout the retry.
+    let handle = unsafe {
+        ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING)
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: ReOpenFile returned a new handle owned exclusively by this File.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+// Align the offset, transfer length and buffer for 512-byte and 4 KiB
+// sectors. Volumes that reject this alignment take the buffered fallback.
+#[cold]
+fn read_aligned(reader: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()> {
+    use std::os::windows::fs::FileExt;
+
+    const ALIGN: usize = 4096;
+    if out.is_empty() || out.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    let skip = (offset % ALIGN as u64) as usize;
+    let start = offset - skip as u64;
+    let end = skip.checked_add(out.len())?;
+    let span = end.checked_next_multiple_of(ALIGN)?;
+    if start.checked_add(span as u64)? > i64::MAX as u64 {
+        return None;
+    }
+
+    let size = span.checked_add(ALIGN - 1)?;
+    let mut bytes = Vec::<u8>::new();
+    bytes.try_reserve_exact(size).ok()?;
+    bytes.resize(size, 0);
+    let pad = bytes.as_ptr().align_offset(ALIGN);
+    let aligned = bytes.get_mut(pad..pad.checked_add(span)?)?;
+    // EOF may cut off padding, but never publish a partial record.
+    if reader.seek_read(aligned, start).ok()? < end {
+        return None;
+    }
+    out.copy_from_slice(&aligned[skip..end]);
+    Some(())
+}
+
+#[cold]
+fn read_retry(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    if let Some(reader) = reopen_uncached(file)
+        && read_aligned(&reader, out, offset).is_some()
+    {
+        return Ok(());
+    }
+    super::read_exact_at(file, out, offset)
+}
+
+/// Failed plain file reads only. Never extend a borrowed memory span.
 #[cold]
 pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     if request.options != ZLIB {
@@ -233,21 +422,43 @@ pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Resul
         entry.id.as_ref().and_then(super::store::FileId::basename),
         request.offset,
         entry.length.or_else(|| entry.file.metadata().ok().map(|m| m.len())),
-        |buf, at| super::read_exact_at(&entry.file, buf, at),
+        |buf, at| read_retry(&entry.file, buf, at),
     )
 }
 
-fn finish_record(source: &mut Vec<u8>, out: &mut [u8], tail: &[u8]) -> Result<usize, &'static str> {
+// A trailer read or size check can fail after the first decode error.
+// Only a terminal decoder error can diagnose the record's contents.
+#[derive(Debug, PartialEq, Eq)]
+enum RetryError {
+    Decode(&'static str),
+    Other(&'static str),
+}
+
+impl From<&'static str> for RetryError {
+    fn from(why: &'static str) -> Self {
+        Self::Other(why)
+    }
+}
+
+impl RetryError {
+    fn reason(&self) -> &'static str {
+        match *self {
+            Self::Decode(why) | Self::Other(why) => why,
+        }
+    }
+}
+
+fn finish_record(source: &mut Vec<u8>, out: &mut [u8], tail: &[u8]) -> Result<usize, RetryError> {
     let tail = &tail[..tail.len().min(4)];
     if source.len() > MAX_RECORD_BYTES - tail.len() {
-        return Err("record size outside archive retry limits");
+        return Err(RetryError::Other("record size outside archive retry limits"));
     }
     // A normal Vec growth here can double the buffer for just four bytes.
     source.try_reserve_exact(tail.len()).map_err(|_| "no memory for retry")?;
     source.extend_from_slice(tail);
-    let n = super::inflate_zlib(source, out)?;
+    let n = super::inflate_zlib(source, out).map_err(RetryError::Decode)?;
     if n != out.len() {
-        return Err("completed record did not fill destination");
+        return Err(RetryError::Other("completed record did not fill destination"));
     }
     Ok(n)
 }
@@ -295,13 +506,13 @@ fn retry_archive(
         // #827: some 64 KiB RPF records omit the end of the four-byte
         // Adler-32 trailer from source_size. Never read beyond EOF.
         if output.len() != 65536 || !archive.is_some_and(|name| name.ends_with(".rpf")) {
-            return Err(why);
+            return Err(RetryError::Decode(why));
         }
         let at = offset.checked_add(source.len() as u64).ok_or("record offset overflow")?;
         let available = length.ok_or("archive length unknown")?.saturating_sub(at);
         let tail = available.min(4) as usize;
         if tail == 0 {
-            return Err(why);
+            return Err(RetryError::Decode(why));
         }
         let mut extra = [0; 4];
         read_part(&mut extra[..tail], at, "trailer")?;
@@ -311,10 +522,15 @@ fn retry_archive(
     tracing::warn!(
         archive, offset, requested = source.len(), read = read_len, trailer_read,
         digest = %digest, changed, written = result.as_ref().ok().copied(),
-        recovered = result.is_ok(), reason = result.as_ref().err().copied(),
+        recovered = result.is_ok(), reason = result.as_ref().err().map(RetryError::reason),
         "dstorage: retried archive read with zlib-rs"
     );
-    let n = result?;
+    let n = result.map_err(|error| match error {
+        RetryError::Decode(_) if !changed && source.iter().all(|&byte| byte == 0) => {
+            "archive record was all zeros on both reads"
+        }
+        _ => error.reason(),
+    })?;
     output[..n].copy_from_slice(&decoded[..n]);
     Ok(n)
 }
@@ -329,7 +545,7 @@ pub(super) mod tests {
 
     thread_local! {
         pub(in super::super) static NOTIFIED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-        pub(super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+        pub(in super::super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     fn compressed(len: usize) -> Vec<u8> {
@@ -402,6 +618,16 @@ pub(super) mod tests {
         size: usize,
         expected: Result<(), HRESULT>,
     ) -> Vec<u8> {
+        archive_with_first_read(source, missing, size, expected, None)
+    }
+
+    fn archive_with_first_read(
+        source: &[u8],
+        missing: usize,
+        size: usize,
+        expected: Result<(), HRESULT>,
+        first_read: Option<&[u8]>,
+    ) -> Vec<u8> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Relaxed);
         let path = std::env::temp_dir().join(format!("larp-zlib-{}-{id}.rpf", std::process::id()));
@@ -413,6 +639,15 @@ pub(super) mod tests {
             refs: std::sync::atomic::AtomicU32::new(1),
             state: File::new(handle, id),
         };
+        // Feed the pooled reader a different record. Recovery reads the
+        // original file, so no file needs to change while open.
+        let alternate = path.with_extension("first");
+        if let Some(bytes) = first_read {
+            assert_eq!(bytes.len(), source.len());
+            std::fs::write(&alternate, bytes).unwrap();
+            let reader = std::fs::File::open(&alternate).unwrap();
+            file.state.readers.lock().unwrap().push(reader);
+        }
         let (mut request, mut key) = memory_request(source, size);
         request.source = std::ptr::from_ref(&file).cast();
         request.options = ZLIB;
@@ -422,10 +657,136 @@ pub(super) mod tests {
             offset: 0,
             bytes: request.source_size,
         };
-        let out = compare(request, key, expected, expected.is_ok() && missing == 0);
+        let cacheable = expected.is_ok() && missing == 0 && first_read.is_none();
+        let out = compare(request, key, expected, cacheable);
         drop(file);
+        if first_read.is_some() {
+            std::fs::remove_file(alternate).unwrap();
+        }
         std::fs::remove_file(path).unwrap();
         out
+    }
+
+    #[test]
+    fn aligned_retry_requires_the_record_but_not_sector_padding_at_eof() {
+        let path = std::env::temp_dir().join(format!("larp-aligned-{}.rpf", std::process::id()));
+        let bytes: Vec<u8> = (0..4133).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        // Exercise the same range calculations even without direct I/O support.
+        let file = std::fs::File::open(&path).unwrap();
+        for at in [0, 4093, 4096, 4097] {
+            let mut buf = vec![0; bytes.len() - at];
+            assert_eq!(read_aligned(&file, &mut buf, at as u64), Some(()));
+            assert_eq!(buf, bytes[at..]);
+        }
+        let eof = bytes.len() as u64;
+        for at in [eof - 1, eof, eof + 1, i64::MAX as u64 - 16, u64::MAX] {
+            let mut buf = [0xa5; 16];
+            assert_eq!(read_aligned(&file, &mut buf, at), None);
+            assert_eq!(buf, [0xa5; 16]);
+        }
+        assert_eq!(read_aligned(&file, &mut [], 0), None);
+        assert_eq!(read_aligned(&file, &mut vec![0; MAX_RECORD_BYTES + 1], 4095), None);
+        // A short direct read falls back to the original reader's byte count.
+        let mut buf = [0xa5; 2];
+        assert_eq!(read_retry(&file, &mut buf, eof - 1), Err((1, super::super::END_OF_FILE)));
+        assert_eq!(buf, [bytes[bytes.len() - 1], 0xa5]);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn denied_direct_reopen_retries_on_the_original_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = std::env::temp_dir().join(format!("larp-buffered-{}.rpf", std::process::id()));
+        std::fs::write(&path, b"prefix-record").unwrap();
+        let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(reopen_uncached(&file).is_none());
+        let mut buf = [0; 6];
+        assert_eq!(read_retry(&file, &mut buf, 7), Ok(()));
+        assert_eq!(&buf, b"record");
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Windows volume supporting unbuffered reads"]
+    fn direct_retry_verifies_a_record_across_sectors_and_releases_handles() {
+        let record = compressed(262144);
+        let mut bad = record.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let mut out = vec![0; 262144];
+        assert!(super::super::inflate_zlib(&bad, &mut out).is_err());
+        out.fill(0xa5);
+
+        let path = std::env::temp_dir().join(format!("larp-direct-{}.rpf", std::process::id()));
+        let mut bytes = vec![0x42; 4093];
+        bytes.extend_from_slice(&record);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let eof = bytes.len() as u64;
+        let n = retry_archive(&bad, &mut out, Some("test.rpf"), 4093, Some(eof), |buf, at| {
+            let reader = reopen_uncached(&file).unwrap();
+            read_aligned(&reader, buf, at).ok_or((0, INVALID_DATA))
+        });
+        assert_eq!(n, Ok(out.len()));
+        assert!(out.iter().all(|&byte| byte == 0x33));
+
+        // FILE_SHARE_READ excludes deletion while any reopened handle lives.
+        let reader = reopen_uncached(&file).unwrap();
+        assert_eq!(read_aligned(&reader, &mut [0; 2], eof - 1), None);
+        assert!(std::panic::catch_unwind(move || {
+            let _reader = reader;
+            panic!("unwind during retry");
+        }).is_err());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shorter_verified_reread_cannot_publish_the_failed_decoders_tail() {
+        let mut bad = compressed(8192);
+        *bad.last_mut().unwrap() ^= 1;
+        let mut good = compressed(4096);
+        assert!(good.len() <= bad.len());
+        good.resize(bad.len(), 0);
+
+        // Prove the original decoder writes past the end of the good stream.
+        let mut partial = vec![0xa5; 8192];
+        assert_eq!(super::super::inflate(&bad, &mut partial), Err(INVALID_DATA));
+        assert_eq!(partial[4096], 0x33);
+        Scratch::intermediate(8192).unwrap().fill(0xcc);
+        let out = archive_with_first_read(&good, 0, 8192, Ok(()), Some(&bad));
+        assert_eq!(&out[..4096], &[0x33; 4096]);
+        assert_eq!(&out[4096..], &[0xa5; 4096]);
+    }
+
+    #[test]
+    fn padded_short_stream_publishes_only_the_returned_prefix() {
+        // A fixed-Huffman 'A' followed by enough input padding to exercise
+        // libdeflate's fast loop, which stores two bytes for one literal.
+        let mut stream = vec![0x78, 0x9c, 0x73, 0x04, 0, 0, 0x42, 0, 0x42];
+        stream.extend_from_slice(&[0; 64]);
+        let (request, key) = memory_request(&stream, 4096);
+        let out = compare(request, key, Ok(()), true);
+        assert_eq!(out[0], b'A');
+        assert!(out[1..].iter().all(|&byte| byte == 0xa5));
+    }
+
+    #[test]
+    fn zlib_before_bcpack_exposes_only_the_inflated_bytes_on_reuse() {
+        let mut retained = super::super::Scratch::intermediate(16384).unwrap();
+        retained.fill(0xa5);
+        let at = retained.as_ptr();
+        drop(retained);
+        let compressed = compressed(4096);
+        let (mut request, _) = memory_request(&compressed, 8192);
+        request.options |= 1 << 1;
+        request.intermediate_size = 8192;
+        let packed = super::super::unpacked_source(&request, 1).unwrap();
+        assert_eq!(packed.as_ptr(), at);
+        assert_eq!(&*packed, &[0x33; 4096]);
     }
 
     #[test]
@@ -479,18 +840,162 @@ pub(super) mod tests {
             size: 8,
         }
     }
+
+    #[test]
+    fn stored_result_respects_ram_admission_and_keeps_only_the_verified_prefix() {
+        let key = Key { size: 16384, ..key(u64::MAX) };
+        let cached = || shard(&key).lock().unwrap().get(&key);
+        let payload = vec![0x31; key.size as usize - 7];
+        Miss(None).remember_stored(&payload);
+        assert!(cached().is_none());
+        Miss(Some((key, MIB))).remember_stored(&vec![0; key.size as usize + 1]);
+        assert!(cached().is_none());
+        Miss(Some((key, MIB))).remember_stored(&payload);
+        let hit = cached().expect("disk hit retained for the next read");
+        assert_eq!(hit.as_slice(), payload);
+        assert_eq!(hit.capacity(), key.size as usize);
+    }
+
+    #[test]
+    fn only_verified_bytes_become_visible_in_reserved_output() {
+        let mut input = compressed(4096);
+        let mut data = Vec::with_capacity(8192);
+        *input.last_mut().unwrap() ^= 1;
+        assert_eq!(inflate_uninit(&input, &mut data, 8192), Err(INVALID_DATA));
+        assert!(data.is_empty());
+        *input.last_mut().unwrap() ^= 1;
+        inflate_uninit(&input, &mut data, 8192).unwrap();
+        assert_eq!(data, [0x33; 4096]);
+    }
+
+    #[test]
+    fn allocation_releases_once_and_retries_once_or_returns_oom() {
+        let (request, _) = memory_request(b"test", 4096);
+        for fail_again in [false, true] {
+            let mut attempts = 0;
+            let releases = std::cell::Cell::new(0);
+            let result = allocate_output(&request, |data, size| {
+                assert_eq!(releases.get(), attempts);
+                attempts += 1;
+                let fail = attempts == 1 || fail_again;
+                data.try_reserve_exact(if fail { usize::MAX } else { size })
+            }, || releases.set(releases.get() + 1));
+            assert_eq!((attempts, releases.get()), (2, 1));
+            if fail_again {
+                assert_eq!(result.unwrap_err(), super::super::E_OUTOFMEMORY);
+            } else {
+                let data = result.unwrap();
+                assert!(data.is_empty() && data.capacity() >= 4096);
+            }
+        }
+        let data = allocate_output(&request, Vec::try_reserve_exact, || panic!("unneeded release")).unwrap();
+        assert!(data.is_empty() && data.capacity() >= 4096);
+    }
+
+    #[test]
+    fn full_referenced_sweep_releases_last_arcs_after_unlock_and_charges_capacity() {
+        let bucket = Mutex::new(Shard::default());
+        let mut retired = Vec::new();
+        let mut weak = Vec::new();
+        let budget = MAX_ENTRIES * 8;
+        for i in 0..MAX_ENTRIES as u64 {
+            let value = Arc::new(vec![3; 8]);
+            weak.push(Arc::downgrade(&value));
+            insert_and_collect(&bucket, key(i), &value, budget, &mut retired);
+            bucket.lock().unwrap().get(&key(i)).unwrap();
+        }
+        let active = weak[1].upgrade().unwrap();
+        let mut bytes = Vec::with_capacity(budget);
+        bytes.push(7);
+        let decoded = Arc::new(bytes);
+        insert_and_collect(&bucket, key(9000), &decoded, budget, &mut retired);
+        assert_eq!(retired.len(), MAX_ENTRIES);
+        assert_eq!(Arc::strong_count(&retired[0]), 1);
+        assert!(weak.iter().all(|w| w.upgrade().is_some()));
+        {
+            let shard = bucket.try_lock().expect("shard unlocked before releasing evictions");
+            assert_eq!((shard.used, shard.order.len(), shard.data.len()), (budget, 1, 1));
+        }
+        retired.clear();
+        assert!(weak[0].upgrade().is_none());
+        assert_eq!(Arc::strong_count(&active), 1);
+        assert_eq!(active.as_slice(), &[3; 8]);
+        drop(active);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+        // A duplicate cannot evict the winner, even with a full budget.
+        insert_and_collect(&bucket, key(9000), &Arc::new(vec![9; 8]), budget, &mut retired);
+        assert!(retired.is_empty());
+        assert!(Arc::ptr_eq(&bucket.lock().unwrap().get(&key(9000)).unwrap(), &decoded));
+    }
+
+    #[test]
+    fn racing_decodes_publish_only_one_value() {
+        let bucket = Mutex::new(Shard::default());
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let (bucket, start) = (&bucket, &start);
+                scope.spawn(move || {
+                    let value = Arc::new(vec![i; 8]);
+                    start.wait();
+                    insert_and_collect(bucket, key(0), &value, 8, &mut Vec::new());
+                    assert_eq!(value.as_slice(), &[i; 8]);
+                });
+            }
+        });
+        let shard = bucket.lock().unwrap();
+        assert_eq!((shard.used, shard.order.len(), shard.data.len()), (8, 1, 1));
+    }
+
+    #[test]
+    fn pressure_releases_cache_ownership_but_keeps_active_copies() {
+        // Clearing the process-wide cache must not race the cache hit tests.
+        const CHILD: &str = "LARP_TEST_DSTORAGE_PRESSURE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let bucket = shard(&key(0));
+        let mut cache = bucket.lock().unwrap();
+        cache.insert(key(0), Arc::new(vec![7; 8]), 16, &mut Vec::new());
+        cache.insert(key(1), Arc::new(vec![9; 8]), 16, &mut Vec::new());
+        let active = cache.get(&key(0)).unwrap();
+        let idle = Arc::downgrade(&cache.get(&key(1)).unwrap());
+        drop(cache);
+
+        release_decoded();
+        assert!(idle.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&active), 1);
+        assert_eq!(active.as_slice(), &[7; 8]);
+        let mut cache = bucket.lock().unwrap();
+        assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
+        cache.insert(key(0), Arc::new(vec![3; 8]), 8, &mut Vec::new());
+        assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);
+    }
+
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();
         for i in 0..2 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut Vec::new());
         }
         let hold = cache.get(&key(0)).unwrap();
-        cache.insert(key(2), Arc::new(vec![2; 8]), 16);
+        cache.insert(key(2), Arc::new(vec![2; 8]), 16, &mut Vec::new());
         assert!(cache.get(&key(1)).is_none());
         assert!(cache.get(&key(0)).is_some());
         for i in 3..9 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut Vec::new());
         }
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
@@ -499,12 +1004,12 @@ pub(super) mod tests {
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();
         for _ in 0..4 {
-            cache.insert(key(1), Arc::new(vec![3; 8]), 8);
+            cache.insert(key(1), Arc::new(vec![3; 8]), 8, &mut Vec::new());
         }
         assert_eq!((cache.used, cache.order.len()), (8, 1));
         assert!(cache.get(&key(2)).is_none());
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
-        cache.insert(key(3), Arc::new(vec![0; 9]), 8);
+        cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut Vec::new());
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
     }
@@ -549,7 +1054,7 @@ pub(super) mod tests {
         oversized.truncate(MAX_RECORD_BYTES);
         assert_eq!(
             finish_record(&mut oversized, &mut small, &[0; 4]),
-            Err("record size outside archive retry limits")
+            Err(RetryError::Other("record size outside archive retry limits"))
         );
         assert_eq!(oversized.len(), MAX_RECORD_BYTES);
     }
@@ -578,6 +1083,65 @@ pub(super) mod tests {
         assert_eq!(n, 4096);
         assert_eq!(&output[..n], &[0x41; 4096]);
         assert!(output[n..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn zero_record_diagnosis_requires_two_complete_identical_reads() {
+        let zeros = [0; 32];
+        let mut damaged = zeros;
+        damaged[31] = 1;
+        let mut out = [0xa5; 4096];
+        let raw = |bytes: &[u8]| super::super::inflate_zlib(bytes, &mut [0; 4096]).unwrap_err();
+        for (first, second, expected) in [
+            (zeros, zeros, "archive record was all zeros on both reads"),
+            (damaged, zeros, raw(&zeros)),
+            (zeros, damaged, raw(&damaged)),
+            (damaged, damaged, raw(&damaged)),
+        ] {
+            let result = retry_archive(&first, &mut out, None, 0, None, |buf, _| {
+                buf.copy_from_slice(&second);
+                Ok(())
+            });
+            assert_eq!(result, Err(expected));
+            assert_eq!(out, [0xa5; 4096]);
+        }
+        assert_eq!(
+            retry_archive(&[], &mut out, None, 0, None, |_, _| panic!("unexpected reread")),
+            Err("record size outside archive retry limits")
+        );
+        assert_eq!(
+            retry_archive(&zeros, &mut out, None, 0, None, |_, _| Err((8, INVALID_DATA))),
+            Err("archive retry read failed")
+        );
+        // Exercise the dispatcher with caching disabled and enabled.
+        archive(&zeros, 0, 4096, Err(INVALID_DATA));
+    }
+
+    #[test]
+    fn zero_record_diagnosis_excludes_trailer_bytes_and_preserves_io_errors() {
+        let mut out = vec![0xa5; 65536];
+        for fail_trailer in [false, true] {
+            let read = |buf: &mut [u8], at| {
+                if at == 0 {
+                    buf.fill(0);
+                } else {
+                    assert_eq!(at, 32);
+                    if fail_trailer {
+                        return Err((0, INVALID_DATA));
+                    }
+                    buf.fill(1);
+                }
+                Ok(())
+            };
+            let result = retry_archive(&[0; 32], &mut out, Some("test.rpf"), 0, Some(36), read);
+            let why = if fail_trailer {
+                "archive retry read failed"
+            } else {
+                "archive record was all zeros on both reads"
+            };
+            assert_eq!(result, Err(why));
+            assert!(out.iter().all(|&b| b == 0xa5));
+        }
     }
 
     #[test]
@@ -620,6 +1184,15 @@ pub(super) mod tests {
 
     #[test]
     fn repeated_decode_matches_bytes_and_never_reuses_a_mutated_memory_source() {
+        fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
+            match lookup_with_limit(request, limit) {
+                Lookup::Hit(bytes) => Some(Ok(Entry::Decoded(bytes))),
+                Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0)
+                    .and_then(|source| miss.serve(request, source))),
+                Lookup::Direct => None,
+            }
+        }
+
         // Two equal-size compressed streams at the same address, shorter than
         // the destination. A cache hit must not change either written length.
         let mut src: [u8; 28] = [
@@ -638,9 +1211,10 @@ pub(super) mod tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        assert!(serve_with_limit(&req, 0).is_none());
+        assert!(matches!(serve_with_limit(&req, 0), Some(Ok(Entry::Uncached(_)))));
         let decoded = |r: &Request| match serve_with_limit(r, MIB).unwrap().unwrap() {
             Entry::Decoded(bytes) => bytes,
+            Entry::Uncached(_) => panic!("cacheable stream unexpectedly bypassed the cache"),
             Entry::Replay(_) => panic!("valid stream unexpectedly failed"),
         };
         let first = decoded(&req);

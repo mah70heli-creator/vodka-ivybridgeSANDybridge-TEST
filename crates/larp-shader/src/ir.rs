@@ -485,23 +485,43 @@ fn unspill(
         })
         .collect();
     let mut webs = site_webs(&candidates, &parks, &partner, &graph);
-    for web in &mut webs {
-        let Some(c) = take_pair(&mut free) else {
-            return Vec::new();
-        };
-        web.code = c;
-    }
-    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
-    for &slot in &slots {
-        if codes.iter().any(|c| c.0 == slot) {
-            continue;
+    // A code of its own for every parked lane that has none yet, from the codes `left` has free.
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
+    let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
+        let mut out = Vec::new();
+        for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
+            let c = (108..=123)
+                .chain((0..105).rev())
+                .chain(past..255)
+                .find(|&c| left[c])?;
+            left[c] = false;
+            out.push((slot, c as u8));
         }
-        let Some(c) = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| free[c]) else {
-            return Vec::new();
-        };
-        free[c] = false;
-        codes.push((slot, c as u8));
-    }
+        Some(out)
+    };
+    // The webs take their pairs first. If they don't all get one, or leave a lane without a
+    // code, no web keeps any: their sites move one scalar at a time like the others.
+    let mut after_webs = free;
+    let web_codes: Option<Vec<u8>> = webs.iter().map(|_| take_pair(&mut after_webs)).collect();
+    let fitted = web_codes.and_then(|c| Some((c, single_codes(after_webs)?)));
+    let singles = match fitted {
+        Some((web_codes, singles)) => {
+            for (web, c) in webs.iter_mut().zip(web_codes) {
+                web.code = c;
+            }
+            singles
+        }
+        None if !crate::paired_shadows() => return Vec::new(),
+        None => {
+            webs.clear();
+            let Some(singles) = single_codes(free) else {
+                return Vec::new();
+            };
+            singles
+        }
+    };
+    codes.extend(singles);
+    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
     let code_of = |reg: u8, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
         list[i] = gfx10::Instruction {
@@ -1093,11 +1113,9 @@ pub(crate) fn stall_guard_off() -> bool {
 }
 
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    crate::with_translation_setting(&STALL_GUARD_OFF, true, || {
+        crate::with_translation_setting(&STILL_WIDE, false, || (f(), STILL_WIDE.get()))
+    })
 }
 
 pub(crate) fn note_still_wide() {
@@ -1114,18 +1132,12 @@ pub(crate) fn loops_open() -> bool {
 
 /// Runs `f` with [`loops_open`] for the program being translated on this thread.
 pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = LOOPS_OPEN.replace(on);
-    let r = f();
-    LOOPS_OPEN.set(before);
-    r
+    crate::with_translation_setting(&LOOPS_OPEN, on, f)
 }
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::with_translation_setting(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -2560,3 +2572,53 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests;
+
+// Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::*;
+    use std::panic::{catch_unwind, panic_any};
+
+    fn modes() -> [bool; 4] {
+        [stall_guard_off(), STILL_WIDE.get(), loops_open(), gone_on()]
+    }
+
+    #[test]
+    fn failed_retry_restores_all_four_worker_flags() {
+        assert_eq!(modes(), [false; 4]);
+        let failed = catch_unwind(|| {
+            without_stall_guard(|| {
+                note_still_wide();
+                with_loops_open(true, || with_gone(true, || panic_any(modes())))
+            })
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&[true; 4]));
+        assert_eq!(modes(), [false; 4]);
+    }
+
+    #[test]
+    fn nested_retry_preserves_the_outer_result_and_reports_its_own_width() {
+        let result = without_stall_guard(|| {
+            note_still_wide();
+            with_loops_open(true, || {
+                with_gone(true, || {
+                    let failed = catch_unwind(|| {
+                        without_stall_guard(|| {
+                            with_loops_open(false, || with_gone(false, || panic_any(modes())))
+                        })
+                    })
+                    .unwrap_err();
+                    assert_eq!(failed.downcast_ref(), Some(&[true, false, false, false]));
+                    assert_eq!(modes(), [true; 4]);
+                    let retry = without_stall_guard(|| 42);
+                    assert_eq!(retry, (42, false));
+                    assert_eq!(modes(), [true; 4]);
+                    retry.0
+                })
+            })
+        });
+        assert_eq!(result, (42, true));
+        assert_eq!(modes(), [false; 4]);
+    }
+}

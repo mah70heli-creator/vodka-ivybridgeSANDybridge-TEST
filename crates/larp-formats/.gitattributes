@@ -1,0 +1,3 @@
+# These exact bytes are part of the decoded-texture store identity.
+src/bcpack/bcpack.rs text eol=lf
+src/bcpack/bcpack-tables.bin binary

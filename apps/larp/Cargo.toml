@@ -1,7 +1,7 @@
 [package]
 name = "larp"
 description = "Command-line front end: inspect, census, convert, run."
-version.workspace = true
+version = "0.8.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,10 +20,10 @@ larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
+# Static translation of unsupported title instructions on pre-Haswell CPUs.
+iced-x86.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
-# Static translation of AVX2/FMA/BMI/LZCNT/MOVBE title code on older CPUs (`ivy_bridge*.rs`).
-iced-x86.workspace = true
 blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
@@ -33,6 +33,7 @@ larp-ultrawide.workspace = true
 tracing.workspace = true
 
 [features]
+replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
@@ -49,9 +50,9 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Periodically flush LLVM PGO counters during -Cprofile-generate training runs
+# (VODKA exits via TerminateProcess so atexit handlers do not run).
+pgo-flush = []
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Memory"] }

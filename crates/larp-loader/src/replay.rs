@@ -52,6 +52,7 @@ static INDEX_AT: AtomicUsize = AtomicUsize::new(0);
 static ADDED: [AtomicU8; MAX_ADDED] = [const { AtomicU8::new(0) }; MAX_ADDED];
 static ADDED_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Calls that were run again (diagnostics).
+#[cfg(feature = "diagnostics")]
 static REPLAYED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -87,13 +88,7 @@ fn block() -> usize {
 
 /// Called by the thunk with the flag 0, before the function's first run:
 /// how many more runs follow it.
-extern "C" fn begin(entry: *const Entry) -> u32 {
-    // SAFETY: an entry of `replay_install`, never freed.
-    if unsafe { (*entry).dirty } != 0 {
-        // Not a call under way in the sense of the others: what it calls
-        // is run again as if called by itself.
-        return 0;
-    }
+extern "C" fn begin() -> u32 {
     let depth = DEPTH.get();
     DEPTH.set(depth + 1);
     if depth > 0 {
@@ -104,7 +99,7 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
 
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
-extern "C" fn pass(_entry: *const Entry, left: u32) {
+extern "C" fn pass(left: u32) {
     let count = ADDED_COUNT.load(Ordering::Relaxed);
     let Some(slot) = count.checked_sub(left as usize) else { return };
     let block = block();
@@ -115,6 +110,7 @@ extern "C" fn pass(_entry: *const Entry, left: u32) {
         if slot == 0 {
             INDEX_WAS.set(index.read());
             FAKED.set(true);
+            #[cfg(feature = "diagnostics")]
             REPLAYED.fetch_add(1, Ordering::Relaxed);
         }
         index.write(ADDED[slot].load(Ordering::Relaxed));
@@ -125,7 +121,7 @@ extern "C" fn pass(_entry: *const Entry, left: u32) {
 /// After the added runs, before the function runs as the title called it
 /// (last, so what it leaves in the calling thread's own state is what the
 /// title left there): the thread's two bytes as they were.
-extern "C" fn restore(_entry: *const Entry) {
+extern "C" fn restore() {
     if !FAKED.replace(false) {
         return;
     }
@@ -137,13 +133,13 @@ extern "C" fn restore(_entry: *const Entry) {
     }
 }
 
-extern "C" fn end(entry: *const Entry) {
+extern "C" fn end() {
+    DEPTH.set(DEPTH.get() - 1);
+}
+
+extern "C" fn end_dirty(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
-    if dirty == 0 {
-        DEPTH.set(DEPTH.get() - 1);
-        return;
-    }
     for added in &ADDED[..ADDED_COUNT.load(Ordering::Acquire)] {
         let slot = added.load(Ordering::Relaxed) as usize + 1;
         for row in &DIRTY_ROWS {
@@ -177,6 +173,22 @@ macro_rules! run {
     };
 }
 
+// Recording threads run the original function directly in both thunks.
+macro_rules! recording_jump {
+    () => {
+        "
+        mov rax, gs:[0x58]
+        add rax, [rip + {tls_slot}]
+        mov rax, [rax]
+        add rax, [rip + {flag_at}]
+        cmp byte ptr [rax], 0
+        je 2f
+        jmp qword ptr [r11]
+    2:
+        "
+    };
+}
+
 // In: r11 = the function's `Entry`; everything else as the function's
 // caller left it. rax and r11 carry nothing between functions in the
 // title's calling convention.
@@ -187,14 +199,9 @@ std::arch::global_asm!(
         .def larp_replay_thunk; .scl 2; .type 32; .endef
         .seh_proc larp_replay_thunk
     larp_replay_thunk:
-        mov rax, gs:[0x58]
-        add rax, [rip + {tls_slot}]
-        mov rax, [rax]
-        add rax, [rip + {flag_at}]
-        cmp byte ptr [rax], 0
-        je 2f
-        jmp qword ptr [r11]
-    2:
+        ",
+        recording_jump!(),
+        "
         push rbp
         .seh_pushreg rbp
         mov rbp, rsp
@@ -220,14 +227,12 @@ std::arch::global_asm!(
         movaps [rsp + 0xD0], xmm2
         movaps [rsp + 0xE0], xmm3
         mov rbx, r11
-        mov rcx, rbx
         call {begin}
         mov r12d, eax
     3:
         test r12d, r12d
         jz 4f
-        mov rcx, rbx
-        mov edx, r12d
+        mov ecx, r12d
         call {pass}
         ",
         run!(),
@@ -235,14 +240,12 @@ std::arch::global_asm!(
         dec r12d
         jmp 3b
     4:
-        mov rcx, rbx
         call {restore}
         ",
         run!(),
         "
         mov [rsp + 0xA8], rax
         movaps [rsp + 0xF0], xmm0
-        mov rcx, rbx
         call {end}
         mov rax, [rsp + 0xA8]
         movaps xmm0, [rsp + 0xF0]
@@ -264,8 +267,52 @@ std::arch::global_asm!(
     end = sym end,
 );
 
+// A dirty setter runs just once, without changing DEPTH or the TLS bytes.
+// Its nested setters can still replay. Keep the register arguments live and
+// forward the eight stack arguments into the new Win64 call frame using
+// volatile xmm4/5. The entry sits above those arguments, outside shadow space.
+std::arch::global_asm!(
+    concat!(
+        "
+        .globl larp_replay_dirty_thunk
+        .def larp_replay_dirty_thunk; .scl 2; .type 32; .endef
+        .seh_proc larp_replay_dirty_thunk
+    larp_replay_dirty_thunk:
+        ",
+        recording_jump!(),
+        "
+        sub rsp, 0x68
+        .seh_stackalloc 0x68
+        .seh_endprologue
+        mov [rsp + 0x60], r11
+        movaps xmm4, [rsp + 0x90]
+        movaps xmm5, [rsp + 0xA0]
+        movaps [rsp + 0x20], xmm4
+        movaps [rsp + 0x30], xmm5
+        movaps xmm4, [rsp + 0xB0]
+        movaps xmm5, [rsp + 0xC0]
+        movaps [rsp + 0x40], xmm4
+        movaps [rsp + 0x50], xmm5
+        call qword ptr [r11]
+        mov [rsp + 0x20], rax
+        movaps [rsp + 0x30], xmm0
+        mov rcx, [rsp + 0x60]
+        call {end_dirty}
+        mov rax, [rsp + 0x20]
+        movaps xmm0, [rsp + 0x30]
+        add rsp, 0x68
+        ret
+        .seh_endproc
+        "
+    ),
+    tls_slot = sym TLS_SLOT,
+    flag_at = sym FLAG_AT,
+    end_dirty = sym end_dirty,
+);
+
 unsafe extern "C" {
     fn larp_replay_thunk();
+    fn larp_replay_dirty_thunk();
 }
 
 /// The first whole instructions of the function at `target`, five bytes or
@@ -359,9 +406,16 @@ pub fn replay_dirty(rows: [usize; 3]) {
     }
 }
 
-/// Calls run again since the process started.
+/// Calls run again since the process started, or zero without diagnostics.
 pub fn replayed() -> usize {
-    REPLAYED.load(Ordering::Relaxed)
+    #[cfg(feature = "diagnostics")]
+    {
+        REPLAYED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        0
+    }
 }
 
 /// Detours each function of `functions` (its start, its end, and the dirty
@@ -388,7 +442,8 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         code[..2].copy_from_slice(&[0x49, 0xBB]);
         code[2..10].copy_from_slice(&(entry as *const Entry as u64).to_le_bytes());
         code[10..12].copy_from_slice(&[0x48, 0xB8]);
-        code[12..20].copy_from_slice(&(larp_replay_thunk as *const () as u64).to_le_bytes());
+        let thunk = entry.thunk();
+        code[12..20].copy_from_slice(&(thunk as *const () as u64).to_le_bytes());
         code[20..22].copy_from_slice(&[0xFF, 0xE0]);
         // SAFETY: inside the allocation above, still writable.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB) };
@@ -411,4 +466,72 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         }
     }
     failed
+}
+
+impl Entry {
+    fn thunk(&self) -> unsafe extern "C" fn() {
+        if self.dirty == 0 { larp_replay_thunk } else { larp_replay_dirty_thunk }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicU32;
+
+    thread_local! {
+        static FLAG: Cell<u8> = const { Cell::new(0) };
+        static INDEX: Cell<u8> = const { Cell::new(3) };
+        static CALLS: RefCell<Vec<(u8, u8, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    // Stand in for an installed stub. Let the compiler lay out a real Win64
+    // call, including a floating point argument and all eight stack words.
+    #[unsafe(naked)]
+    unsafe extern "C" fn invoke(
+        _: *const Entry, _: unsafe extern "C" fn(), _: f64, _: u64,
+        _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+    ) -> f64 {
+        std::arch::naked_asm!("mov r11, rcx", "jmp rdx");
+    }
+
+    extern "C" fn setter(
+        _: *const Entry, _: unsafe extern "C" fn(), value: f64, n: u64,
+        a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
+    ) -> f64 {
+        CALLS.with_borrow_mut(|calls| calls.push((FLAG.get(), INDEX.get(), DEPTH.get())));
+        if [n, a, b, c, d, e, f, g, h] == [4, 5, 6, 7, 8, 9, 10, 11, 12] { value } else { -1.0 }
+    }
+
+    #[test]
+    fn dirty_and_full_thunks_forward_arguments_and_respect_recording_slots() {
+        // Use the test executable's own static TLS block (slot zero).
+        let base = block();
+        replay_bytes(0, FLAG.with(|v| v.as_ptr() as usize - base), INDEX.with(|v| v.as_ptr() as usize - base));
+        let rows = [const { [const { AtomicU32::new(1) }; 9] }; 3];
+        replay_dirty(std::array::from_fn(|i| rows[i].as_ptr() as usize));
+        replay_for(&[5, 7]);
+        let call = |dirty| {
+            let entry = Entry { original: AtomicUsize::new(setter as *const () as usize), dirty };
+            // SAFETY: invoke and setter have matching signatures, and the
+            // entry, TLS and rows remain live until the thunk returns.
+            let result = unsafe { invoke(&entry, entry.thunk(), 2.5, 4, 5, 6, 7, 8, 9, 10, 11, 12) };
+            assert_eq!(result, 2.5);
+            CALLS.take()
+        };
+        FLAG.set(1);
+        assert_eq!(call(4), [(1, 3, 0)]);
+        FLAG.set(0);
+        assert_eq!(call(2), [(0, 3, 0)]);
+        for row in &rows {
+            assert_eq!(row.each_ref().map(|v| v.load(Ordering::Relaxed)), [1, 1, 1, 1, 1, 1, 3, 1, 3]);
+        }
+        assert_eq!(call(0), [(1, 5, 1), (1, 7, 1), (0, 3, 1)]);
+        assert_eq!(DEPTH.get(), 0);
+        assert_eq!(replayed(), usize::from(cfg!(feature = "diagnostics")));
+        replay_for(&[]);
+        replay_dirty([0; 3]);
+        replay_bytes(0, 0, 0);
+    }
 }

@@ -109,7 +109,7 @@ body:
       description: |
         **Drag and drop the files into this box** (zip them if GitHub refuses a file):
         - Windows: `launcher.log` from **Console → Open Logs Folder**
-        - Linux: attach terminal output from the affected run. Append `> vodka.log 2>&1` to your launch command to save it.
+        - Linux: choose **Log → Save log** in the Linux launcher. For the full terminal output, append `> vodka.log 2>&1` to the `linux/run.sh` command.
         - For crashes, attach `7952987A/crashes.log` from your data folder. See Game & Paths on Windows. On Linux the default is `~/.local/share/vodka/data`.
       placeholder: Drop launcher.log and crashes.log here
     validations:

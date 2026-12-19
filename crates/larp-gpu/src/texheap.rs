@@ -56,7 +56,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, pools: *mut [u64; 2]);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -94,7 +94,7 @@ fn allocator_flags() -> u32 {
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
-// retain an empty block and compaction waits for three top blocks of slack.
+// retain an empty block and compaction normally waits for three top blocks of slack.
 // The choice lasts for the run. Allow for a 10-12 GiB launch budget falling
 // below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
@@ -108,7 +108,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     {
         return mb << 20;
     }
-    match figures {
+    match crate::cardmem::pressure_figures(figures) {
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
@@ -309,11 +309,32 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// worth and a quarter of the heaps, the free space is stranded in heaps
 /// that hold a few textures each. With the card past its target
 /// (`card_over`), the quarter is not waited for: the streaming pressure
-/// thins textures then.
+/// thins textures then. Only past the budget do we accept two blocks
+/// of slack, leaving one spare after reclaiming a whole block.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    compaction_wanted_with(heaps, taken, block, card_over, || {
+        crate::cardmem::figures().is_some_and(|f| f.over_budget())
+    })
+}
+
+fn compaction_wanted_with(
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    card_over: bool,
+    over_budget: impl FnOnce() -> bool,
+) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    if block == 0 || free < 2 * block {
+        return false;
+    }
+    if free >= block * COMPACT_SLACK_BLOCKS {
+        return card_over || free * 4 >= heaps;
+    }
+    // The caller reports crossing the target. Only query the budget in
+    // the narrow range where the answer changes the decision.
+    card_over && over_budget()
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
@@ -323,24 +344,37 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+    block_usage().map(|([count, pooled, all, _], _)| [count, pooled, all])
 }
 
-/// Same pass, including allocated bytes for compaction.
-pub(crate) fn block_usage() -> Option<[u64; 4]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+/// [Block bytes, allocated bytes] in pool_for order: medium, targets, 4 KiB, large, huge.
+pub(crate) type PoolBytes = [[u64; 2]; 5];
+
+/// Sample the pool pairs alongside the totals, without a second statistics walk.
+pub(crate) fn block_usage() -> Option<([u64; 4], PoolBytes)> {
+    sample_blocks(ALLOCATOR.get()?.as_ref())
+}
+
+fn sample_blocks(allocator: Option<&Allocator>) -> Option<([u64; 4], PoolBytes)> {
+    let allocator = allocator?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    let mut pools = PoolBytes::default();
+    // SAFETY: the allocator is live and the shim writes exactly five pairs.
     unsafe {
-        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
+        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled, pools.as_mut_ptr());
         larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
-    Some([count, pooled, all, taken])
+    Some(([count, pooled, all, taken], pools))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_allocator_has_no_pool_sample() {
+        assert_eq!(sample_blocks(None), None);
+    }
 
     /// The cache's key holds every field of a description: two that differ
     /// in any one are two keys.
@@ -410,9 +444,20 @@ mod tests {
         let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
         assert!(!super::compaction_wanted(heaps, taken, B, false));
         assert!(super::compaction_wanted(heaps, taken, B, true));
-        // The allocator's own slack is never moved for.
-        assert!(!super::compaction_wanted(40 * B, 38 * B, B, true));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
+    }
+
+    #[test]
+    fn two_blocks_of_slack_trigger_compaction_only_past_budget() {
+        const B: u64 = BLOCK_COMPACT;
+        let wanted = |free, over_budget| compaction_wanted_with(40 * B, 40 * B - free, B, true, || over_budget);
+        assert!(!wanted(2 * B - 1, true));
+        assert!(wanted(2 * B, true));
+        assert!(!wanted(2 * B, false));
+        assert!(!wanted(3 * B - 1, false));
+        assert!(wanted(3 * B, false));
+        assert!(!compaction_wanted_with(8 * B, 6 * B, B, false, || unreachable!()));
+        assert!(compaction_wanted_with(12 * B, 9 * B, B, false, || unreachable!()));
     }
 
     unsafe extern "C" {
@@ -446,6 +491,9 @@ mod tests {
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
             larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            let allocator = Allocator { raw: heaps, block: BLOCK_COMPACT };
+            let (_, empty) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!(empty, [[0, 0]; 5]);
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 64,
@@ -478,6 +526,9 @@ mod tests {
             place(&mut texture).ok().expect("placed once memory is there");
             let texture = ID3D12Resource::from_raw(texture);
             assert!(taken() > 0);
+            let ([_, pooled, _, allocated], pools) = sample_blocks(Some(&allocator)).unwrap();
+            assert_eq!(pools.iter().map(|p| p[0]).sum::<u64>(), pooled);
+            assert_eq!(pools.iter().map(|p| p[1]).sum::<u64>(), allocated);
 
             // The sparse heaps' list cannot grow: none is found, nothing is free.
             let (mut sparse, mut count, mut free) = ([0u64; 4], 7, 7);
@@ -497,6 +548,9 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
         assert_eq!(select_block_size(None, None), BLOCK);
+        assert_eq!(select_block_size(None, card(0, GIB)), BLOCK);
+        assert_eq!(select_block_size(Some("32"), card(0, GIB)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(14 * GIB, GIB)), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
@@ -513,7 +567,7 @@ mod tests {
     #[test]
     fn launch_block_allows_compaction_after_a_budget_drop() {
         // #871: the budget fell to 9864 MiB with 10195 MiB in use. The
-        // original 128 MiB blocks left 375 MiB just below the slack gate.
+        // original 128 MiB blocks left 375 MiB just below the normal slack gate.
         let launch = crate::cardmem::Figures {
             budget: 11175 << 20,
             system: 11175 << 20,
@@ -522,7 +576,8 @@ mod tests {
         let block = select_block_size(None, Some(launch));
         assert_eq!(block, BLOCK);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
-        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
+        assert!(!compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || false));
+        assert!(compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || true));
     }
 
     #[test]

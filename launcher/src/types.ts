@@ -13,16 +13,17 @@ export type Language =
   | 'it'
   | 'pl'
   | 'tr'
+  | 'ja'
   | 'ko'
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'System' | 'Logs'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'display' | 'controls' | 'game' | 'launcher' | 'advanced' | 'experimental' | 'keybinds' | 'version'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
-export type LogFilter = 'all' | 'game' | 'shaders'
-export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
-export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
+export type LogFilter = 'all' | 'game' | 'shaders' | 'launcher' | 'problems'
+export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'vice' | 'ocean' | 'leonida' | 'zinc' | 'chalk'
+export type PresetId = BackendPresetId | 'ink'
 
 export interface Paths {
   gameDir: string
@@ -53,6 +54,7 @@ export interface LaunchOptions {
   perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
+  autoRuntimes: boolean
   gameLanguage: string
   ultrawide: boolean
   disableNativeMods: boolean
@@ -60,6 +62,7 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  rainFix: boolean
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
@@ -76,9 +79,48 @@ export interface Theme {
   colors: Values
 }
 
+export interface LinuxOptions {
+  runner: 'proton' | 'wine'
+  proton: string
+  wine: string
+  protonPrefix: string
+  winePrefix: string
+  fsr: string
+  gameFile: string
+  automatic?: Partial<Record<'gameDir' | 'dataDir' | 'cacheDir', string>>
+  pins: Partial<Record<'frame_rate' | 'display_mode' | 'upscaler' | 'upscaler_mode' | 'frame_generation', string>>
+}
+
+export interface PlatformFacts {
+  updateMode: 'automatic' | 'manual'
+  archive: string
+  profile: boolean
+  agility: boolean
+  shortcut: boolean
+  requiredChecks: string[]
+  actions: string[]
+  runtimeDir: string | null
+  core: string
+  shaderDir: string | null
+  dataDir: string
+  cacheDir: string
+  logs: string
+  runnerChoices: LinuxOptions['runner'][]
+  defaultPins: LinuxOptions['pins']
+  pickers: [string, 'directory' | 'fileOrDirectory' | 'file' | 'exe'][]
+  prefixes: [string, string] | null
+  importPath: string | null
+  keyHints: [string, string][]
+  messages: [string, string][]
+}
+
 export interface Config {
+  linux?: LinuxOptions
+  rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions
+  activeProfile: string
+  profiles: Record<string, { launch: LaunchOptions; settings: Values }>
   theme: Theme
   language: Language
 }
@@ -93,7 +135,22 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface CoreMismatch {
+  launcherBuild: string
+  selectedBuild: string
+  selected: string
+  bundled: string | null
+}
+
+export interface RuntimeStatus {
+  packages: Package[]
+  mismatch: CoreMismatch | null
+}
+
 export interface Bootstrap {
+  platform: PlatformFacts
+  startupStatus: import('./api/diagnostics').DiagnosticStatus | null
+  firstRun: boolean
   appVersion: string
   systemLanguage: string | null
   config: Config
@@ -125,9 +182,14 @@ export interface UpdateProgress {
 }
 
 export interface Hardware {
+  displayWidth?: number
+  displayHeight?: number
+  arch: 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
+  driverVersion?: string
+  additionalAdapters?: { gpu: string, vramBytes: number, driverVersion?: string }[]
   logicalCores: number
   os: string
 }
@@ -140,17 +202,12 @@ export interface ProcessStatus {
   total: number | null
   failed: boolean
   cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | null
+  startupError: 'agility' | 'gameBuild' | 'enhancedBarriers' | { d3d12: number } | null
 }
 
 export interface LogLine {
   source: string
   text: string
-}
-
-export interface StoredLogLine extends LogLine {
-  category: 'game' | 'shaders'
-  timestamp: string
 }
 
 export interface Package {
@@ -171,6 +228,7 @@ export interface RuntimeProgress {
 }
 
 export interface PathCheckState {
+  version?: string
   state: 'ok' | 'missing' | 'optional' | 'error'
   detail: string
 }
@@ -194,15 +252,16 @@ export interface Bindings {
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
+  autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
 }
 
 export interface BindingsPayload {
-  path: string
-  exists: boolean
-  bindings: Bindings
+  source: { path: string; digest: string | null }
+  bindings: Bindings | null
+  error: string | null
 }
 
 export interface SetupCheck {
@@ -213,6 +272,42 @@ export interface SetupCheck {
   fix?: string | null
   admin: boolean
   reboot: boolean
+  /** Label of a button that opens the exact preview of a reversible change. */
+  review?: string | null
+  /** VODKA's earlier change is still in place and can be undone. */
+  restore?: boolean
+  /** A change waits for a restart of Windows. */
+  pendingRestart?: boolean
+  /** Key of the manual steps for this row. */
+  guide?: string | null
+}
+
+export interface PagefilePreview {
+  token: string
+  kind: 'append' | 'convert' | 'restore'
+  target: string
+  targetFreeGb: string | null
+  /** `null`: the registry value does not exist. */
+  before: string[] | null
+  after: string[] | null
+  changed: number[]
+  notes: string[]
+}
+
+export interface DxrPreview {
+  token: string
+  kind: 'apply' | 'restore'
+  app: string
+  exe: string
+  profile: string
+  prior: 'localOff' | 'inherited'
+}
+
+export type SetupPreview = PagefilePreview | DxrPreview
+
+export interface SetupOutcome {
+  outcome: string
+  code: number | null
 }
 
 export interface SaveSource {

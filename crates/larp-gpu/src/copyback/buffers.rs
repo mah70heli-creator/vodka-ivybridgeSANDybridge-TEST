@@ -439,6 +439,19 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+/// Non-consuming check of the work in [`written`] for send-as-prepared
+/// (adapted from CUWF, vodka #1048). Registration publishes the buffer and
+/// any first copy together under KEPT. A later registration is still picked
+/// up by [`written`], which alone drains the pending copies.
+pub(crate) fn will_copy(writes: &[usize]) -> bool {
+    let kepts = kept();
+    copies_written(writes, &kepts.by_resource, !kepts.first.is_empty())
+}
+
+fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool) -> bool {
+    owed || (!buffered.is_empty() && writes.iter().any(|resource| buffered.contains_key(resource)))
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
@@ -450,13 +463,13 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
             return work;
         }
         for run in runs {
-            for (resource, copy) in run.wrote() {
+            run.for_each_wrote(|resource, copy| {
                 if let Some(k) = kepts.by_resource.get(&resource)
                     && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
                 {
-                    work.push((k.clone(), copy));
+                    work.push((k.clone(), copy.clone()));
                 }
-            }
+            });
         }
         !kepts.first.is_empty()
     };
@@ -621,6 +634,33 @@ pub fn item_free(block: usize) -> bool {
     true
 }
 
+/// Computes adjusted `(row_pitch, slice_pitch)` for a title `LinearLayout`
+/// reading directly from a layer-owned `ItemBlock` whose D3D12 `RowPitch`
+/// exceeds the unpadded row width.
+pub fn linear_layout_pitches(
+    orig_pitch: u32,
+    orig_rows: u32,
+    block_pitch: u32,
+    block_rows: u32,
+) -> Option<(u32, u32)> {
+    if block_pitch > orig_pitch && block_rows == orig_rows && block_rows > 0 {
+        Some((block_pitch, block_pitch.checked_mul(block_rows)?))
+    } else {
+        None
+    }
+}
+
+/// Returns `(RowPitch, rows)` if `block` is a live layer-owned `ItemBlock`.
+pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
+    if block == 0 {
+        return None;
+    }
+    kept()
+        .items
+        .get(&block)
+        .map(|b| (b.footprint.Footprint.RowPitch, b.rows))
+}
+
 // ----- The check (diagnostics) -----
 
 /// The title reads the buffer at `address` (a reader's pointer: a
@@ -767,4 +807,49 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_layout_only_expands_matching_padded_rows_without_overflow() {
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 536), Some((3584, 1_921_024)));
+        assert_eq!(linear_layout_pitches(3840, 536, 3840, 536), None);
+        assert_eq!(linear_layout_pitches(3840, 536, 3584, 536), None);
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 134), None);
+        assert_eq!(linear_layout_pitches(3456, 0, 3584, 0), None);
+        assert_eq!(linear_layout_pitches(1, 2, 1 << 31, 2), None);
+        assert_eq!(linear_layout_pitches(1, 1, u32::MAX, 1), Some((u32::MAX, u32::MAX)));
+        assert_eq!(item_pitch_and_rows(0), None);
+        assert_eq!(item_pitch_and_rows(usize::MAX), None);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter with enhanced barriers"]
+    fn only_live_item_blocks_supply_pitch_and_rows() {
+        let block = Block::make(3584 * 536).unwrap();
+        let address = block.data;
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.RowPitch = 3584;
+        let item = ItemBlock { block, resource: 0, subresource: 0, footprint, rows: 536 };
+        assert!(kept_mut().items.insert(address, item).is_none());
+        assert_eq!(item_pitch_and_rows(address), Some((3584, 536)));
+        assert_eq!(item_pitch_and_rows(address + 1), None);
+        assert!(item_free(address));
+        assert_eq!(item_pitch_and_rows(address), None);
+    }
+
+    #[test]
+    fn readback_includes_owed_copies_and_only_buffered_writes() {
+        let buffered = HashMap::from([(7, ())]);
+        // A first copy or a retry is due even with no writes in this call.
+        assert!(copies_written(&[], &buffered, true));
+        assert!(copies_written(&[2, 3], &buffered, true));
+        assert!(copies_written(&[2, 7], &buffered, false));
+        assert!(!copies_written(&[2, 3], &buffered, false));
+        assert!(!copies_written(&[], &buffered, false));
+        assert!(!copies_written(&[7], &HashMap::<usize, ()>::new(), false));
+    }
 }

@@ -489,16 +489,13 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
-                tracing::info!("spawn_main: thread started, running on_start");
                 on_start();
                 #[cfg(feature = "diagnostics")]
                 crate::tls_watch::arm_this_thread();
                 for (name, dll) in &dlls {
-                    tracing::info!(dll = %name, "spawn_main: attaching dll");
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
                 }
-                tracing::info!("spawn_main: running title TLS callbacks");
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
@@ -506,7 +503,6 @@ impl LoadedImage {
                 // SAFETY: the entry RVA came from the original image header.
                 let entry: Entry =
                     unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
-                tracing::info!(entry = ?(self.base() + self.info.entry_rva as usize), "spawn_main: calling title entry point");
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 Ok(unsafe { entry(std::ptr::null_mut()) })
             })

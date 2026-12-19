@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import {
-  fovSlider, fovSetting, graphicsTabFields, automaticSwitchOptions, isBinarySwitchDef, launchFields, pathsReady,
+  fovSlider, fovSetting, postfxFields, graphicsTabFields, hdrSliderFields, automaticSwitchOptions, isBinarySwitchDef, launchFields, pathsReady,
   segmentedTitleControls, titleSwitchOff,
 } from '../src/controls.ts'
 import { setLanguage, t } from '../src/i18n.ts'
@@ -93,8 +94,8 @@ test('Arabic labels, keybind and console data bindings survive shared rendering'
   globalThis.document = { documentElement: {} }
   await setLanguage('ar', null)
   try {
-    const toggle = renderSwitch('kb-bool', 'invertY', 'Invert Y-Axis', true)
-    assert.ok(toggle.includes(`aria-label="${esc(t('Invert Y-Axis'))}"`))
+    const toggle = renderSwitch('kb-bool', 'invertY', 'Invert Y axis', true)
+    assert.ok(toggle.includes(`aria-label="${esc(t('Invert Y axis'))}"`))
     assert.match(toggle, /data-kb-bool="invertY"/)
     assert.match(toggle, /\p{Script=Arabic}/u)
     const group = renderChoices('log-filter', 'console', 'Console output filter', 'all', [
@@ -111,7 +112,7 @@ test('Arabic labels, keybind and console data bindings survive shared rendering'
 
 test('first-person FOV includes default and every angle in both slider directions', () => {
   const choices = Array.from({ length: 51 }, (_, i) => String(i + 70))
-  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('first_person') + 1], 'first_person_fov')
+  assert.equal(postfxFields[postfxFields.indexOf('first_person') + 1], 'first_person_fov')
   for (const [position, value] of ['default', ...choices].entries()) {
     const slider = fovSlider(choices, value, 'Default')
     assert.equal(slider.index, position)
@@ -121,4 +122,16 @@ test('first-person FOV includes default and every angle in both slider direction
   assert.equal(fovSlider(choices, '120', 'Default').pct, 100)
   assert.equal(fovSlider(choices, 'invalid', 'Default').index, 0)
   assert.equal(fovSetting(choices, 52), 'default')
+})
+
+test('HDR sliders follow HDR10 and step through the runtime choices with their unit', () => {
+  const at = graphicsTabFields.indexOf('hdr') + 1
+  assert.deepEqual(graphicsTabFields.slice(at, at + hdrSliderFields.length), hdrSliderFields)
+  const settings = readFileSync(new URL('../../crates/larp-game/src/settings.rs', import.meta.url), 'utf8')
+  for (const key of hdrSliderFields) assert.ok(settings.includes(`key: "${key}",`), key)
+  const choices = ['400', '1000', '4000']
+  const nits = choice => choice + ' nits'
+  assert.equal(fovSlider(choices, 'default', 'Default', nits).text, 'Default')
+  assert.equal(fovSlider(choices, '1000', 'Default', nits).text, '1000 nits')
+  assert.equal(fovSetting(choices, fovSlider(choices, '4000', 'Default', nits).index), '4000')
 })

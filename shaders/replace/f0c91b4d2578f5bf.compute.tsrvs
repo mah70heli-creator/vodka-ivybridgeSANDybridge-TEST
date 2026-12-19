@@ -1,0 +1,22 @@
+# Tier-3 1-DWORD descriptor-table SRVs for f0c91b4d2578f5bf (t_reg table_root_slot entry shape)
+# Raw table SRVs (t0..t3) pack 2-bit alignment biases at top of ud[1].w (bits 30..31..24..25)
+0 0 31 raw
+1 0 42 raw
+2 0 2 raw
+3 0 15 raw
+4 0 110 tex2d
+5 0 52 tex2d
+6 0 73 tex2d
+7 0 109 tex2d
+8 0 61 tex2d
+9 0 124 tex2d
+10 0 146 tex2d
+11 0 94 tex2d
+12 0 54 tex2d
+13 0 125 tex2d
+14 0 158 tex2d
+15 0 164 tex2d
+16 0 83 tex2d
+17 0 13 buf
+18 0 46 tex2d
+19 0 127 tex2d

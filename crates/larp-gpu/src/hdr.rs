@@ -6,7 +6,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -61,18 +61,52 @@ pub fn status() -> String {
     }
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// SDR UI paper white brightness in nits on an HDR10 output, 80..=500:
+/// `LARP_HDR_PAPER_WHITE`, else the `hdr_paper_white` setting, else
+/// `DARNER_HDR_PAPER_WHITE`, else 150. Read at every use, so a change from
+/// the F10 menu shows from the next frame.
 pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
+    let (larp, darner) = paper_white_env();
+    let asked = match PAPER_WHITE_ASKED.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    };
+    larp.or(asked).or(darner).unwrap_or(150.0)
+}
+
+fn paper_white_env() -> (Option<f32>, Option<f32>) {
+    static ENV: OnceLock<(Option<f32>, Option<f32>)> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let var = |name| std::env::var(name).ok().as_deref().and_then(parse_paper_white);
+        (var("LARP_HDR_PAPER_WHITE"), var("DARNER_HDR_PAPER_WHITE"))
     })
+}
+
+/// Preserve the model's pre-slider exposure for the whole run. A live HUD
+/// adjustment must not change the neural renderer's input or its history.
+pub(crate) fn scene_paper_white() -> f32 {
+    let (larp, darner) = paper_white_env();
+    larp.or(darner).unwrap_or(150.0)
+}
+
+/// The paper white asked for by `settings.ini` or the F10 menu, as `f32`
+/// bits (`0`: none).
+static PAPER_WHITE_ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the paper white from `settings.ini` or the F10 menu (`None`: the
+/// default). `LARP_HDR_PAPER_WHITE` wins over it.
+pub fn ask_paper_white(nits: Option<f32>) {
+    let bits = nits.and_then(held_paper_white).map_or(0, f32::to_bits);
+    PAPER_WHITE_ASKED.store(bits, Ordering::Relaxed);
+}
+
+/// A paper white given as text: a finite number of nits, held to 80..=500.
+pub fn parse_paper_white(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().and_then(held_paper_white)
+}
+
+fn held_paper_white(nits: f32) -> Option<f32> {
+    nits.is_finite().then(|| nits.clamp(80.0, 500.0))
 }
 
 /// SMPTE ST 2084 constants.
@@ -285,6 +319,24 @@ mod tests {
         }
         for v in ["", "0", " 0 ", "off", "false"] {
             assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
+
+    #[test]
+    fn paper_white_follows_the_setting_and_is_held_in_range() {
+        for (text, nits) in [("203", Some(203.0)), (" 40 ", Some(80.0)), ("1000", Some(500.0))] {
+            assert_eq!(parse_paper_white(text), nits, "{text:?}");
+        }
+        for text in ["", "bright", "NaN", "inf"] {
+            assert_eq!(parse_paper_white(text), None, "{text:?}");
+        }
+        if std::env::var_os("LARP_HDR_PAPER_WHITE").is_some() || std::env::var_os("DARNER_HDR_PAPER_WHITE").is_some() {
+            return;
+        }
+        for (asked, nits) in [(Some(203.0), 203.0), (Some(1e9), 500.0), (Some(f32::NAN), 150.0), (None, 150.0)] {
+            ask_paper_white(asked);
+            assert_eq!(paper_white(), nits, "{asked:?}");
+            assert_eq!(scene_paper_white(), 150.0);
         }
     }
 }

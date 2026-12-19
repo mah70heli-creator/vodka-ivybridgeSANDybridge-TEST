@@ -1,0 +1,25 @@
+.settings-tools [hidden] { display: none; }
+.sync-pill.is-error {
+  width: auto;
+  max-width: 100%;
+  color: var(--danger);
+  overflow: visible;
+}
+.sync-pill.is-error .link-btn { color: var(--fg); text-decoration: underline; }
+.settings-tools .sync-pill:not(.is-flash, .is-busy, .is-error) { display: none; }
+.settings-group .setting-info { overflow-wrap: anywhere; }
+.settings-group .setting-label-row { gap: 5px; }
+.settings-group mark { background: var(--accent-soft); color: var(--accent); }
+.settings-group .quick-runtime { grid-column: 1 / -1; }
+.experimental-warning {
+  padding: 12px 14px;
+  border-radius: var(--r);
+  color: var(--fg);
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.experimental-warning strong { color: var(--warn); display: block; }
+.kb-conflict, .kb-conflict .link-btn { color: var(--warn); font-size: 13px; font-weight: 650; }
+.kb-conflict .link-btn { text-decoration: underline; }
+.settings-group .kb-pills { max-inline-size: 280px; }

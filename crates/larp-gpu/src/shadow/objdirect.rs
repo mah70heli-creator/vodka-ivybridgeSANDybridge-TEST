@@ -1,8 +1,9 @@
 //! `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): a buffer object's copy in card
 //! memory the CPU maps (`Shadow::uploaded_copy`), and the whole object
-//! written there in place at a write lock's close, where that is as safe as
-//! the queued upload it replaces.
+//! written there in place at first use and at a write lock's close, where
+//! that is as safe as the queued upload it replaces. First use adapted from
+//! ka1qux/clancy-larp b7352bf0, retaining the cut and copy guards here.
 //!
 //! The rule is the fed heap's (`crate::heapfeed::direct_may_write`), with
 //! the object as its one stripe: the newest submission whose take of the
@@ -14,11 +15,11 @@
 //! flight is the first to see the copy's newest write in place, or while a
 //! cut submission has not been handed to the card yet (`post_cut`). The
 //! decision is made under `OWNED_SENDS` (so in order with the uploads queued
-//! around it); the close enters the shared write epoch under it too, and the
+//! around it); each write enters the shared epoch under it too, and the
 //! bytes are written under the copy's own lock with `OWNED_SENDS` let go,
-//! inside the close's call, so before any title submission that comes after
-//! the close. `heapfeed::cut` waits for the epoch, bumping it under the same
-//! lock, so it cannot miss an in-flight close.
+//! before returning from the first lookup or close. `heapfeed::cut` waits
+//! for the epoch, bumping it under the same lock, so it cannot miss an
+//! in-flight write.
 //!
 //! PCIe safety: the copy's mapping is write-combined card memory. It is only
 //! ever written (title memory is read beside it, never the card back, not
@@ -28,7 +29,7 @@
 //! architectures keep the `SeqCst` fence.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{OWNED_SENDS, Shadow};
 
@@ -51,6 +52,22 @@ pub(super) struct Direct {
 impl Direct {
     pub(super) fn new(map: *mut u8) -> Direct {
         Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)], lock: Mutex::new(()) }
+    }
+
+    /// Called under OWNED_SENDS. A queued fallback must also take this
+    /// lock before reading, so it cannot pass an unfinished first write.
+    pub(super) fn lock(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reserve(&self, finished: u64, cut: u64, post_cut: bool) -> Option<MutexGuard<'_, ()>> {
+        if post_cut
+            || !crate::heapfeed::direct_may_write(self.marks[0].load(Relaxed), self.marks[1].load(Relaxed), finished, cut)
+        {
+            return None;
+        }
+        self.marks[1].fetch_max(cut + 1, Relaxed);
+        Some(self.lock())
     }
 }
 
@@ -75,69 +92,57 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
     }
 }
 
-/// The close of a write lock on the buffer object whose copy `shadow` is in
-/// card memory the CPU maps. If no queued upload of the copy is still to run
-/// and no submission in flight is the first to see its newest write in place
-/// (`crate::heapfeed::direct_may_write`), the write's mark is set under
-/// `OWNED_SENDS`, the copy's own lock taken, `OWNED_SENDS` let go and title
-/// memory's bytes written into the copy: true. False (nothing done): the
-/// caller queues the upload as before.
-pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
-    let (Some(d), Some(object)) = (&shadow.object_direct, &shadow.uploaded) else { return false };
-    let len = shadow.len as usize;
-    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+/// A write reserved before the table publishes a new copy, or at close.
+/// A cut cannot pass the reservation until the mapped stores have drained.
+pub(super) struct Write<'a> {
+    shadow: &'a Arc<Shadow>,
+    object: &'a crate::bufobj::Object,
+    direct: &'a Direct,
+    why: crate::bufobj::Sent,
+    _writing: MutexGuard<'a, ()>,
+    epoch: u64,
+}
+
+/// Decide under OWNED_SENDS so a cut cannot miss the shared write epoch.
+/// At first use the copy is still private, so its own lock is uncontended.
+/// None leaves the ordinary queued upload responsible for the bytes.
+pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Write<'_>> {
+    let direct = shadow.object_direct.as_deref()?;
+    let object = shadow.uploaded.as_deref()?;
+    let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
-    // A cut submission not yet handed to the card: a write stamped `cut + 1`
-    // now would land in card memory ahead of that submission's GPU reads.
-    if crate::heapfeed::post_cut() {
-        drop(sends);
-        COUNTS[2].fetch_add(1, Relaxed);
-        COUNTS[3].fetch_add(len as u64, Relaxed);
-        return false;
-    }
-    if !crate::heapfeed::direct_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut) {
-        drop(sends);
-        COUNTS[2].fetch_add(1, Relaxed);
-        COUNTS[3].fetch_add(len as u64, Relaxed);
-        return false;
-    }
-    d.marks[1].fetch_max(cut + 1, Relaxed);
-    // Enter the shared write epoch while `OWNED_SENDS` is still held, so
-    // `heapfeed::cut` (which bumps it under the same lock) cannot miss this
-    // close when it waits for the bytes.
+    let Some(writing) = direct.reserve(finished, cut, crate::heapfeed::post_cut()) else {
+        if matches!(why, crate::bufobj::Sent::Close) {
+            COUNTS[2].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(shadow.len, Relaxed);
+        }
+        return None;
+    };
     let epoch = crate::heapfeed::direct_write_enter(1);
-    #[cfg(feature = "diagnostics")]
-    check::written(shadow);
-    let writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
-    drop(sends);
-    // SAFETY: the copy is mapped whole at `map`, `len` bytes at least;
-    // written only under `lock`.
-    let into = unsafe { std::slice::from_raw_parts_mut(d.map as *mut u8, len) };
-    // Diagnostics builds' check hashes what goes up: read beside, not from
-    // the copy (write-combined).
-    #[cfg(feature = "diagnostics")]
-    {
-        let mut beside = vec![0u8; len];
-        if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-            beside.fill(0);
+    Some(Write { shadow, object, direct, why, _writing: writing, epoch })
+}
+
+impl Write<'_> {
+    /// No table or send lock is held over the title read.
+    pub(super) fn finish(self) {
+        #[cfg(feature = "diagnostics")]
+        check::written(self.shadow);
+        // SAFETY: the copy is mapped whole and held alive by shadow.
+        // The per-copy lock excludes any overlapping writes.
+        let into = unsafe { std::slice::from_raw_parts_mut(self.direct.map as *mut u8, self.shadow.len as usize) };
+        super::write_object(self.object, self.why, into);
+        if matches!(self.why, crate::bufobj::Sent::Close) {
+            COUNTS[0].fetch_add(1, Relaxed);
+            COUNTS[1].fetch_add(self.shadow.len, Relaxed);
         }
-        into.copy_from_slice(&beside);
-        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &beside);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        if !crate::host::read_title(shadow.start as *const u8, into) {
-            into.fill(0);
-        }
-        crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+}
+
+impl Drop for Write<'_> {
+    fn drop(&mut self) {
+        // Drain write-combined stores before letting the next writer in.
+        crate::heapfeed::direct_write_done(self.epoch, 1);
     }
-    // (Drains the write-combining buffers before the lock goes, and leaves
-    // the shared write epoch the cut waits for.)
-    crate::heapfeed::direct_write_done(epoch, 1);
-    drop(writing);
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add(len as u64, Relaxed);
-    true
 }
 
 /// Diagnostics, `LARP_OBJECT_DIRECT`: buffer objects' copies written in
@@ -229,4 +234,38 @@ pub(crate) fn line(frames: f64) {
         c[3] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_first_write_serializes_closes_and_marks_the_next_cut() {
+        let mut byte = 0u8;
+        let direct = Direct::new(&raw mut byte);
+        let first = direct.reserve(8, 10, false).expect("the new mapping has no pending copies");
+        assert_eq!(direct.marks[1].load(Relaxed), 11);
+        assert!(direct.lock.try_lock().is_err());
+        drop(first);
+        // A later close before the cut can replace the same bytes. Once
+        // the cut has seen them, the GPU must finish before the next one.
+        assert!(direct.reserve(8, 10, false).is_some());
+        assert!(direct.reserve(10, 11, false).is_none());
+        assert!(direct.reserve(11, 11, false).is_some());
+        assert_eq!(direct.marks[1].load(Relaxed), 12);
+    }
+
+    #[test]
+    fn mapped_first_write_falls_back_across_a_cut_or_queued_copy() {
+        let mut byte = 0u8;
+        let direct = Direct::new(&raw mut byte);
+        assert!(direct.reserve(4, 5, true).is_none());
+        direct.marks[0].store(PENDING, Relaxed);
+        assert!(direct.reserve(5, 5, false).is_none());
+        direct.marks[0].store(6, Relaxed);
+        assert!(direct.reserve(5, 6, false).is_none());
+        assert_eq!(direct.marks[1].load(Relaxed), 0);
+        assert!(direct.reserve(6, 6, false).is_some());
+    }
 }

@@ -320,3 +320,117 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
+
+/// The pair of `a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair`
+/// (s[20:21] in lanes 4 and 5 of v10, lane 4 reused for s30), then
+/// `fillers` other scalars parked one lane each (s40 into lanes of v11.. and back into s41).
+/// Every parked lane takes a scalar code of its own and the pair two more, from the 240 the
+/// program leaves free: 97 user codes it never names, 16 trap temporaries and 127 past the
+/// machine's.
+fn a_pair_among_fillers(fillers: u32) -> Program {
+    let mut words = vec![
+        writelane(10, 20, 4),
+        writelane(10, 21, 5),
+        vec![0x7E04_0281], // v_mov_b32 v2, 1
+        readlane(22, 10, 4),
+        readlane(23, 10, 5),
+        writelane(10, 30, 4),
+        readlane(31, 10, 4),
+    ];
+    for k in 0..fillers {
+        let (v, lane) = (11 + k / 64, k % 64);
+        words.push(writelane(v, 40, lane));
+        words.push(readlane(41, v, lane));
+    }
+    parked(&words)
+}
+
+#[test]
+fn a_pair_too_many_for_the_codes_left_leaves_the_others_moved_one_by_one() {
+    // 236 fillers: the pair, its two lanes and the fillers take all 240 codes
+    let fits = a_pair_among_fillers(236);
+    assert_eq!(
+        instructions(&fits, "s_mov_b64").len(),
+        2,
+        "the pair still fits"
+    );
+    // one more: the pair and every lane no longer fit together, every lane alone does
+    let tight = a_pair_among_fillers(237);
+    assert!(instructions(&tight, "s_mov_b64").is_empty());
+    // (the pair's four sites, s30's two and two per filler)
+    assert_eq!(
+        instructions(&tight, "s_mov_b32").len(),
+        6 + 2 * 237,
+        "every parked scalar moves alone"
+    );
+    // two more: not every lane alone either, so the program stays as it is
+    let full = a_pair_among_fillers(239);
+    assert!(instructions(&full, "s_mov_b64").is_empty());
+    assert!(instructions(&full, "s_mov_b32").is_empty());
+    assert_eq!(instructions(&full, "v_writelane_b32").len(), 3 + 239);
+}
+
+/// `pairs` lane pairs that move together on their own (s[40:41] into two lanes of v11.. and
+/// back into s[42:43]), then the web of
+/// `a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair` in v10 and again
+/// in v14. The program names every even user code, so the user codes it leaves free are odd
+/// ones with no neighbour free: the pairs come only from the 8 of the trap temporaries and the
+/// 63 past the machine's.
+fn pairs_and_two_webs(pairs: u32) -> Program {
+    let mut words: Vec<Vec<u32>> = (0..105)
+        .step_by(2)
+        .map(|n| vec![0xBE80_0380 | n << 16]) // s_mov_b32 sN, 0
+        .collect();
+    for k in 0..pairs {
+        let (v, lane) = (11 + k / 32, 2 * (k % 32));
+        words.extend([
+            writelane(v, 40, lane),
+            writelane(v, 41, lane + 1),
+            readlane(42, v, lane),
+            readlane(43, v, lane + 1),
+        ]);
+    }
+    for v in [10, 14] {
+        words.extend([
+            writelane(v, 20, 4),
+            writelane(v, 21, 5),
+            vec![0x7E04_0281], // v_mov_b32 v2, 1
+            readlane(22, v, 4),
+            readlane(23, v, 5),
+            writelane(v, 30, 4),
+            readlane(31, v, 4),
+        ]);
+    }
+    parked(&words)
+}
+
+#[test]
+fn webs_that_do_not_all_get_a_pair_keep_none() {
+    // the saves of the pairs and the webs, each into a register pair of its own
+    let saves = |p: &Program| -> Vec<Vec<Reg>> {
+        let wide = instructions(p, "s_mov_b64");
+        let save = |i: &&&Inst| {
+            let from = regs(&i.reads);
+            from == [Reg::S(40), Reg::S(41)] || from == [Reg::S(20), Reg::S(21)]
+        };
+        wide.iter().filter(save).map(|i| regs(&i.writes)).collect()
+    };
+    // 69 pairs leave two of the 71 register pairs: one for each web
+    let fits = pairs_and_two_webs(69);
+    assert_eq!(instructions(&fits, "s_mov_b64").len(), 2 * 69 + 2 * 2);
+    let mut places = saves(&fits);
+    let n = places.len();
+    assert_eq!(n, 69 + 2);
+    places.sort_unstable();
+    places.dedup();
+    assert_eq!(places.len(), n, "each save has a register pair of its own");
+    // one more pair: the first web would still get one, the second not
+    let short = pairs_and_two_webs(70);
+    assert_eq!(
+        instructions(&short, "s_mov_b64").len(),
+        2 * 70,
+        "only the pairs"
+    );
+    // (53 even codes named, and each web's six sites alone)
+    assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
+}

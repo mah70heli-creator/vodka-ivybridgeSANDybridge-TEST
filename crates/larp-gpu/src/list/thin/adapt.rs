@@ -72,16 +72,17 @@ pub(super) struct Window {
     draws: f64,
     /// The longest frame, ms.
     worst: f64,
+    last_ms: Option<f64>,
 }
 
 impl Window {
-    fn add(&mut self, ms: f64, step: Option<f64>, draws: f64) {
+    fn add(&mut self, ms: f64, draws: f64) {
         self.frames += 1;
         self.ms += ms;
         self.worst = self.worst.max(ms);
         self.draws += draws;
-        if let Some(step) = step {
-            self.steps += step;
+        if let Some(last) = self.last_ms.replace(ms) {
+            self.steps += (ms - last).abs();
             self.steps_n += 1;
         }
     }
@@ -113,6 +114,12 @@ pub(super) struct Verdict {
     /// Median over the pairs of the score with our threads over the score
     /// without (below 1: deferring better).
     pub(super) ratio: f64,
+}
+
+impl Verdict {
+    pub(super) fn pause(self) -> Duration {
+        if self.pairs * 2 < PAIRS { RETRY } else { HOLD }
+    }
 }
 
 /// Decides from pairs of (deferring, not) windows.
@@ -151,7 +158,6 @@ pub(super) struct Adapt {
     defer: bool,
     phase: Phase,
     last: Option<Instant>,
-    last_ms: Option<f64>,
     drawn: Option<u64>,
 }
 
@@ -162,7 +168,6 @@ impl Adapt {
             defer: true,
             phase: Phase::Trying { since: now, defer: true, window: Window::default(), waiting: None, pairs: Vec::new() },
             last: None,
-            last_ms: None,
             drawn: None,
         }
     }
@@ -175,15 +180,8 @@ impl Adapt {
     /// A frame presented at `now`, with `drawn` draws counted so far. A
     /// verdict when a trial ends.
     pub(super) fn frame(&mut self, now: Instant, drawn: u64) -> Option<Verdict> {
-        let ms = self.last.map(|l| now.saturating_duration_since(l).as_secs_f64() * 1000.0);
-        let draws = self.drawn.map(|d| drawn.saturating_sub(d) as f64);
-        let step = match (ms, self.last_ms) {
-            (Some(a), Some(b)) => Some((a - b).abs()),
-            _ => None,
-        };
-        self.last = Some(now);
-        self.last_ms = ms;
-        self.drawn = Some(drawn);
+        let last = self.last.replace(now);
+        let draws = self.drawn.replace(drawn).map(|d| drawn.saturating_sub(d) as f64);
         match &mut self.phase {
             Phase::Keeping { until } => {
                 if now >= *until {
@@ -200,10 +198,12 @@ impl Adapt {
             }
             Phase::Trying { since, defer, window, waiting, pairs } => {
                 let into = now.saturating_duration_since(*since);
-                if let (Some(ms), Some(draws)) = (ms, draws)
-                    && into >= SETTLE
+                if let (Some(last), Some(draws)) = (last, draws)
+                    && last.saturating_duration_since(*since) >= SETTLE
+                    && last <= now && into <= WINDOW
                 {
-                    window.add(ms, step, draws);
+                    // Score only intervals that started after settling.
+                    window.add(now.saturating_duration_since(last).as_secs_f64() * 1000.0, draws);
                 }
                 if into < WINDOW {
                     return None;
@@ -222,8 +222,7 @@ impl Adapt {
                 }
                 let v = verdict(pairs);
                 self.defer = v.defer;
-                let next = if v.pairs * 2 < PAIRS { RETRY } else { HOLD };
-                self.phase = Phase::Keeping { until: now + next };
+                self.phase = Phase::Keeping { until: now + v.pause() };
                 Some(v)
             }
         }
@@ -248,6 +247,32 @@ mod tests {
             out.extend(a.frame(*at, *drawn));
         }
         out
+    }
+
+    #[test]
+    fn settling_frames_and_cross_boundary_changes_are_excluded() {
+        let start = Instant::now();
+        let mut a = Adapt::new(start);
+        for (i, ms) in [0, 150, 260, 280, 300].into_iter().enumerate() {
+            a.frame(start + Duration::from_millis(ms), 6000 * i as u64);
+        }
+        let Phase::Trying { window, .. } = &a.phase else { panic!("trial ended"); };
+        assert_eq!(window.frames, 2);
+        assert_eq!(window.worst, 20.0);
+        assert_eq!(window.steps_n, 1);
+        assert_eq!(window.steps, 0.0);
+    }
+
+    #[test]
+    fn switch_starts_a_fresh_sequence_of_settled_intervals() {
+        let start = Instant::now();
+        let mut a = Adapt::new(start);
+        for (i, ms) in [200, 240, 980, 1010, 1209, 1240, 1260].into_iter().enumerate() {
+            a.frame(start + Duration::from_millis(ms), 6000 * i as u64);
+        }
+        let Phase::Trying { window, waiting: Some(previous), .. } = &a.phase else { panic!("no switch") };
+        assert_eq!(previous.frames, 2); // The interval ending at 1010 ms ran past WINDOW.
+        assert_eq!((window.frames, window.ms, window.draws, window.steps_n), (1, 20.0, 6000.0, 0));
     }
 
     #[test]
@@ -321,17 +346,19 @@ mod tests {
         let mut a = Adapt::new(at);
         let menus = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 10.0 } else { 16.0 }, 120));
         assert_eq!(menus[0].pairs, 0, "{menus:?}");
+        assert_eq!(menus[0].pause(), Duration::from_secs(5));
         // In the world, well inside HOLD: a real trial has decided already.
         let world = run(&mut a, &mut at, &mut drawn, 20.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
         assert_eq!(world.len(), 1, "{world:?}");
+        assert_eq!(world[0].pause(), Duration::from_secs(60));
         assert!(world[0].defer && world[0].pairs == PAIRS, "{world:?}");
         assert!(a.defer());
     }
 
     #[test]
     fn windows_of_unlike_load_are_not_compared() {
-        let on = Window { frames: 40, ms: 40.0 * 25.0, steps: 0.0, steps_n: 39, draws: 40.0 * 4000.0, worst: 25.0 };
-        let off = Window { frames: 30, ms: 30.0 * 33.0, steps: 0.0, steps_n: 29, draws: 30.0 * 9000.0, worst: 33.0 };
+        let on = Window { frames: 40, ms: 40.0 * 25.0, steps: 0.0, steps_n: 39, draws: 40.0 * 4000.0, worst: 25.0, ..Window::default() };
+        let off = Window { frames: 30, ms: 30.0 * 33.0, steps: 0.0, steps_n: 29, draws: 30.0 * 9000.0, worst: 33.0, ..Window::default() };
         let v = verdict(&[(on, off); PAIRS]);
         assert_eq!(v.pairs, 0);
         assert!(!v.defer);

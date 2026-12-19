@@ -38,16 +38,14 @@ mod stacks;
 mod threads;
 mod thunks;
 mod tls;
+mod ud2_traps;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
-#[cfg(any(windows, test))]
-mod f16_soft;
-mod ud2_traps;
 mod windows;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
-    report_unhandled_crashes,
+    report_unhandled_crashes, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };
 pub use parachute_guard::enable_parachute_guard;
 pub use after::call_after;

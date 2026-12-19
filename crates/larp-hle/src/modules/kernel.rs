@@ -215,21 +215,29 @@ pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
     host::disable_thread_library_calls(module)
 }
 
+fn title_log_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.trim_end().lines().flat_map(|line| line.split('\r'))
+}
+
+fn log_title_output(text: &str) {
+    // Keep one crash record, but give each line its own title prefix in the log.
+    host::note_title_output(text.trim());
+    for line in title_log_lines(text) {
+        tracing::info!(target: "title", "{line}");
+    }
+}
+
 /// Title debug output goes to our log (no debugger needs to be attached).
 pub extern "system" fn OutputDebugStringA(text: *const u8) {
     if !text.is_null() {
-        let text = narrow(text);
-        host::note_title_output(text.trim());
-        tracing::info!(target: "title", "{}", text.trim_end());
+        log_title_output(&narrow(text));
     }
 }
 
 /// See [`OutputDebugStringA`].
 pub extern "system" fn OutputDebugStringW(text: *const u16) {
     if !text.is_null() {
-        let text = wide(text);
-        host::note_title_output(text.trim());
-        tracing::info!(target: "title", "{}", text.trim_end());
+        log_title_output(&wide(text));
     }
 }
 
@@ -240,6 +248,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     super::lifecycle::drain_saves();
     super::gameinput::shutdown();
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::dlss::nr::clean_exit(code as u32);
     host::exit(code)
 }
 
@@ -344,6 +353,8 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::lifecycle::drain_saves();
         super::gameinput::shutdown();
+        larp_gpu::dlss::nr::clean_exit(code);
+        larp_core::logging::shutdown();
     }
     host::terminate_process(process, code)
 }
@@ -726,7 +737,16 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_game_language, write_locale_wide};
+    use super::{parse_game_language, title_log_lines, write_locale_wide};
+
+    #[test]
+    fn title_log_separates_loader_like_continuations() {
+        let text = "title output\r\nFailed to load library\n  details\rnext\r\n";
+        assert_eq!(
+            title_log_lines(text).collect::<Vec<_>>(),
+            ["title output", "Failed to load library", "  details", "next"]
+        );
+    }
 
     #[test]
     fn game_language_override_accepts_bcp47_and_ignores_auto_or_invalid() {

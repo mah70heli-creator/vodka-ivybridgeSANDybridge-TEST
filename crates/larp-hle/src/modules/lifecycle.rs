@@ -162,6 +162,16 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// A later subclass gets first refusal on cursor and mouse messages.
+/// Never splice it out or install our procedure again above it.
+pub(crate) fn title_subclassed(hwnd: HWND) -> bool {
+    // SAFETY: read-only queries on our foreground window.
+    unsafe {
+        !wm::GetPropW(hwnd, TITLE_PROC).is_null()
+            && wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC) != window_proc as *const () as isize
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -322,6 +332,8 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::dlss::nr::clean_exit(0);
+    larp_core::logging::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

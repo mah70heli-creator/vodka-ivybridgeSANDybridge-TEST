@@ -35,6 +35,8 @@ mod layout;
 mod order;
 #[cfg(test)]
 mod async_tests;
+#[cfg(test)]
+mod read_tests;
 use layout::{BLOB_COUNT, MANIFEST, QUOTA, container_dir, file_name, legacy_name, linked, manifest, version_number};
 
 pub const PROVIDER: Guid = Guid::new(
@@ -1068,21 +1070,72 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
+/// The public blob records have a 32-bit size even on a 64-bit host.
+/// Size and bounded read checks adapted from borxR's PR #1324.
+fn blob_size(bytes: u64) -> Result<u32, HRESULT> {
+    u32::try_from(bytes).map_err(|_| {
+        save_warning!("blob_size", "size_out_of_range", NO_ACCESS);
+        NO_ACCESS
+    })
+}
+
+fn read_payload(path: &Path, expected: u64) -> Result<Vec<u8>, HRESULT> {
+    use std::io::Read;
+
+    let size = blob_size(expected)?;
+    let file = std::fs::File::open(path).map_err(|e| io_error!("read_blob", e))?;
+    // Discovery and the read share the save lock, but an external writer
+    // can still change the file. Probe one extra byte to catch growth.
+    let mut data = Vec::new();
+    data.try_reserve_exact(size as usize + 1)
+        .map_err(|_| NO_ACCESS)?;
+    file.take(expected + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| io_error!("read_blob", e))?;
+    if data.len() != size as usize {
+        save_warning!("read_blob", "size_changed", NO_ACCESS);
+        return Err(NO_ACCESS);
+    }
+    Ok(data)
+}
+
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error!("load_read_base", e))?
         .ok_or(BLOB_NOT_FOUND)?;
-    let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
-        .into_iter()
-        .map(|name| {
-            let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error!("read_blob", e))?;
-            Ok((name, data))
-        })
-        .collect()
+    read_version(&version, names)
+}
+
+fn read_version(
+    version: &Version,
+    names: Option<Vec<String>>,
+) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    let read_at = |i, name| {
+        let data = read_payload(&version.blob(i), version.blob_sizes[i])?;
+        Ok((name, data))
+    };
+    match names {
+        // Like enumeration, read every manifest entry by index even if names repeat.
+        None => version
+            .blobs
+            .iter()
+            .enumerate()
+            .map(|(i, name)| read_at(i, name.clone()))
+            .collect(),
+        Some(names) => names
+            .into_iter()
+            .map(|name| {
+                let i = version
+                    .blobs
+                    .iter()
+                    .position(|b| *b == name)
+                    .ok_or(BLOB_NOT_FOUND)?;
+                read_at(i, name)
+            })
+            .collect(),
+    }
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -1090,9 +1143,19 @@ const BLOB: usize = 24;
 
 /// Blobs laid out as the title reads them: the blob array, then each name
 /// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
-    let mut out = vec![0u8; blobs.len() * BLOB];
+fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
+    let headers = blobs.len().checked_mul(BLOB).ok_or(NO_ACCESS)?;
+    let total = blobs
+        .iter()
+        .try_fold(headers, |len, (name, data)| {
+            len.checked_add(name.len() + 1)?.checked_add(data.len())
+        })
+        .ok_or(NO_ACCESS)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| NO_ACCESS)?;
+    out.resize(headers, 0);
     for (i, (name, data)) in blobs.iter().enumerate() {
+        let size = blob_size(data.len() as u64)?;
         let name_at = base + out.len();
         out.extend_from_slice(name.as_bytes());
         out.push(0);
@@ -1100,10 +1163,10 @@ fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
         out.extend_from_slice(data);
         let entry = &mut out[i * BLOB..(i + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
-        entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&size.to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 /// The names a title passes (`count` strings, or all blobs if null).
@@ -1300,22 +1363,44 @@ extern "system" fn enumerate_blobs(
         return E_INVALIDARG;
     };
     let prefix = text(prefix).unwrap_or_default();
-    let blobs = {
+    let version = {
         let _saves = saves_lock();
         match current_named(&c.dir, &c.name) {
-            Ok(Some(v)) => v.blobs.into_iter().zip(v.blob_sizes).collect(),
-            Ok(None) => Vec::new(),
+            Ok(Some(v)) => v,
+            Ok(None) => return S_OK,
             Err(e) => {
                 save_warning!("enumerate_blobs", e.kind());
-                Vec::new()
+                return S_OK;
             }
         }
     };
-    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+    report_blobs(version, &prefix, context, callback)
+}
+
+fn report_blobs(
+    version: Version,
+    prefix: &str,
+    context: *mut c_void,
+    callback: BlobCallback,
+) -> HRESULT {
+    // Check the whole selection before invoking any callback. An oversized
+    // match must not look like a successful, incomplete list.
+    let matches = version
+        .blobs
+        .into_iter()
+        .zip(version.blob_sizes)
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, size)| Ok((name, blob_size(size)?)))
+        .collect::<Result<Vec<_>, HRESULT>>();
+    let blobs = match matches {
+        Ok(blobs) => blobs,
+        Err(hr) => return hr,
+    };
+    for (name, size) in blobs {
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1341,7 +1426,10 @@ extern "system" fn read_blobs(
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
-    let bytes = layout(&blobs, out as usize);
+    let bytes = match layout(&blobs, out as usize) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
     if out.is_null() || size < bytes.len() {
         return BUFFER_TOO_SMALL;
     }
@@ -1360,7 +1448,7 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)

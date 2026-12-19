@@ -5,11 +5,15 @@ Copies a GitHub release of VODKA to the git.gtahub.st mirror (Forgejo), which th
 .DESCRIPTION
 Pushes main and all tags to https://git.gtahub.st/skuza/vodka, creates the release for -Tag with the
 GitHub release's title and notes (unless it exists), and uploads vodka-win64.zip and SHA256SUMS.txt
-from -Dist. The SHA-256 of the zip is checked against SHA256SUMS.txt before anything is uploaded.
+from -Dist. VODKA-Setup.exe and vodka-linux-x86_64.tar.gz are included when listed in SHA256SUMS.txt.
+Each artifact is checked against its own checksum before anything is uploaded.
 
 The token is read from the file named by -TokenFile or from $env:GTAHUB_TOKEN. It needs the scopes
 "repository: Read and write" (and "user: Read and write" only to create the repository the first time).
 It is sent as an HTTP header and never stored in the git remote.
+
+.PARAMETER CheckAssets
+Verify local files and return the list of asset names without credentials or network access.
 
 .EXAMPLE
 pwsh scripts\publish-mirror.ps1 -Tag v0.4.10 -Dist dist -TokenFile F:\secrets\gtahub.txt
@@ -20,28 +24,40 @@ param(
     [string]$Dist = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [string]$TokenFile = '',
     [string]$Owner = 'skuza',
-    [string]$Repo = 'vodka'
+    [string]$Repo = 'vodka',
+    [switch]$CheckAssets
 )
 $ErrorActionPreference = 'Stop'
+
+$sums = Join-Path $Dist 'SHA256SUMS.txt'
+$lines = @(Get-Content -LiteralPath $sums)
+$assets = @()
+foreach ($name in 'vodka-win64.zip', 'VODKA-Setup.exe', 'vodka-linux-x86_64.tar.gz') {
+    $escaped = [regex]::Escape($name)
+    $entries = @($lines -cmatch "(^|[ \t])\*?$escaped[ \t]*$")
+    if ($entries.Count -eq 0 -and $name -ne 'vodka-win64.zip') { continue }
+    if ($entries.Count -ne 1 -or $entries[0] -cnotmatch "^([0-9a-fA-F]{64})[ \t]+\*?$escaped[ \t]*$") {
+        throw "Expected one SHA256SUMS.txt entry for $name."
+    }
+    $expected = $Matches[1]
+    $path = Join-Path $Dist $name
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {
+        throw "SHA256SUMS.txt does not match $name."
+    }
+    $assets += $path
+}
+$assets += $sums
+if ($CheckAssets) {
+    $assets | ForEach-Object { Split-Path -Leaf $_ }
+    return
+}
+
 $token = if ($TokenFile) { (Get-Content -LiteralPath $TokenFile -Raw).Trim() } else { $env:GTAHUB_TOKEN }
 if (-not $token) { throw 'No token: pass -TokenFile or set GTAHUB_TOKEN.' }
 $headers = @{ Authorization = "token $token" }
 $api = "https://git.gtahub.st/api/v1/repos/$Owner/$Repo"
 $root = Split-Path -Parent $PSScriptRoot
-
-$zip = Join-Path $Dist 'vodka-win64.zip'
-$setup = Join-Path $Dist 'VODKA-Setup.exe'
-$sums = Join-Path $Dist 'SHA256SUMS.txt'
-foreach ($f in $zip, $sums) { if (-not (Test-Path -LiteralPath $f)) { throw "Missing $f" } }
-$sumsText = Get-Content -LiteralPath $sums -Raw
-$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
-if ($sumsText -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not list $hash" }
-$assets = @($zip, $sums)
-if (Test-Path -LiteralPath $setup) {
-    $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
-    if ($sumsText -notmatch [regex]::Escape($setupHash)) { throw "SHA256SUMS.txt does not list $setupHash for VODKA-Setup.exe" }
-    $assets = @($zip, $setup, $sums)
-}
 
 # Validate the source release before making any change on the mirror.
 $ghJson = gh release view $Tag -R skuza-oss/vodka --json tagName,name,body

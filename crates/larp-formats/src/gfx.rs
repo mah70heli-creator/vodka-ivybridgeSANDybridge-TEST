@@ -197,8 +197,12 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The tags in `range` of `bytes`, up to and including the first end tag.
-/// `None` when a tag runs past the range.
+/// `None` when `range` is inverted or out of bounds, or a tag runs past it.
 fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
+    // Check the whole range even if an End tag stops the walk early (pLexiiCoGrapher, #1397).
+    if range.start > range.end || range.end > bytes.len() {
+        return None;
+    }
     let mut found = Vec::new();
     let mut at = range.start;
     while at < range.end {
@@ -883,6 +887,24 @@ mod tests {
     }
 
     #[test]
+    fn tag_ranges_may_be_empty_but_must_fit_the_input() {
+        let bytes = tag(END, &[]);
+        let end = bytes.len();
+
+        assert_eq!(tags(&bytes, end..end), Some(vec![]));
+        assert_eq!(tags(&bytes, end..0), None);
+        assert_eq!(tags(&bytes, 0..end + 1), None);
+    }
+
+    #[test]
+    fn a_movie_with_a_truncated_frame_header_is_refused() {
+        // Both file lengths match. The first rectangle lacks its four
+        // 31-bit fields and the second movie lacks the last frame count byte.
+        assert!(Movie::parse(b"GFX\x0b\x09\0\0\0\xf8").is_none());
+        assert!(Movie::parse(b"GFX\x0b\x0c\0\0\0\0\0\0\0").is_none());
+    }
+
+    #[test]
     fn bytes_that_are_no_movie_are_not_parsed() {
         let good = movie(&[tag(END, &[])]);
         let mut compressed = good.clone();
@@ -1040,6 +1062,24 @@ mod tests {
 
         assert_eq!(parsed.sprites(), None);
         assert_eq!(parsed.timeline(), None);
+    }
+
+    #[test]
+    fn a_sprite_without_a_complete_frame_count_cannot_be_read_or_copied() {
+        let dest = movie(&[tag(END, &[])]);
+        let dest = Movie::parse(&dest).unwrap();
+        for body in [&[5, 0][..], &[5, 0, 1][..]] {
+            let bytes = movie(&[tag(DEFINE_SPRITE, body), tag(END, &[])]);
+            let parsed = Movie::parse(&bytes).unwrap();
+            let copy = SpriteCopy {
+                from: &parsed,
+                sprite: 5,
+                class: b"icons.Copy".to_vec(),
+            };
+
+            assert_eq!(parsed.sprites(), None);
+            assert_eq!(dest.with_sprite_copies(&[copy], &[]), None);
+        }
     }
 
     #[test]

@@ -6,8 +6,8 @@
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! refusals, bypasses of waiting requests and the decoded-result store's
+//! counts. A release build keeps the same calls, which do nothing.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -65,6 +65,9 @@ mod off {
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
+    pub(crate) fn bypassed(_: usize) {}
+    pub(crate) fn capped_start() {}
+    pub(crate) fn capped_probe() {}
 }
 
 #[cfg(feature = "diagnostics")]
@@ -108,6 +111,7 @@ mod on {
         [const { [const { AtomicU64::new(0) }; PHASES] }; SERVED];
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     static DEPTH: AtomicU64 = AtomicU64::new(0);
+    static HEADS: HeadStats = HeadStats::new();
     /// Microseconds: each request's wait in the queue, each status entry's
     /// from its Submit.
     static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -201,6 +205,49 @@ mod on {
     /// A start waited for staging space.
     pub(crate) fn refused() {
         REFUSED.fetch_add(1, Relaxed);
+    }
+
+    struct HeadStats {
+        max_head_bypasses: AtomicU64,
+        capped_starts: AtomicU64,
+        capped_probes: AtomicU64,
+    }
+
+    impl HeadStats {
+        const fn new() -> Self {
+            Self {
+                max_head_bypasses: AtomicU64::new(0),
+                capped_starts: AtomicU64::new(0),
+                capped_probes: AtomicU64::new(0),
+            }
+        }
+
+        fn bypassed(&self, count: usize) {
+            self.max_head_bypasses.fetch_max(count as u64, Relaxed);
+        }
+
+        fn drain(&self) -> (u64, u64, u64) {
+            (
+                take(&self.max_head_bypasses),
+                take(&self.capped_starts),
+                take(&self.capped_probes),
+            )
+        }
+    }
+
+    /// One front's cumulative count after another request actually started ahead of it.
+    pub(crate) fn bypassed(count: usize) {
+        HEADS.bypassed(count);
+    }
+
+    /// A front at its bypass cap started.
+    pub(crate) fn capped_start() {
+        HEADS.capped_starts.fetch_add(1, Relaxed);
+    }
+
+    /// Nothing started while a capped front waited, even if no front would have fit.
+    pub(crate) fn capped_probe() {
+        HEADS.capped_probes.fetch_add(1, Relaxed);
     }
 
     fn take(a: &AtomicU64) -> u64 {
@@ -299,14 +346,31 @@ mod on {
             served.join("; ")
         );
         let (waiting, running) = super::super::depth_now();
+        let (max_head_bypasses, capped_starts, capped_probes) = HEADS.drain();
         tracing::debug!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}",
+             running, most waiting after a Submit {}; staging refusals {}; \
+             max_head_bypasses={max_head_bypasses} capped_starts={capped_starts} capped_probes={capped_probes}",
             spread(&QUEUE_US),
             spread(&STATUS_US),
             take(&DEPTH),
             take(&REFUSED)
         );
         store::report();
+    }
+
+    #[test]
+    fn head_stats_keep_the_highest_count_only_until_drained() {
+        let heads = HeadStats::new();
+        heads.bypassed(1);
+        heads.bypassed(4);
+        heads.bypassed(2);
+        heads.capped_starts.store(1, Relaxed);
+        heads.capped_probes.store(3, Relaxed);
+        assert_eq!(heads.drain(), (4, 1, 3));
+        assert_eq!(heads.drain(), (0, 0, 0));
+
+        heads.bypassed(1);
+        assert_eq!(heads.drain(), (1, 0, 0));
     }
 }

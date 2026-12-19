@@ -166,16 +166,20 @@ fn an_scc_join_around_a_group_barrier_in_several_waves_is_refused_not_widened() 
     }
 }
 
-/// Both constant-cost passes need the full tile on Wave32. Only the screen-space
-/// trace has the guarded read of LDS[0] (VODKA #468).
+/// The constant-cost classifier uses lane pairs (reversible via `LARP_PAIRED_SHADOWS=0`);
+/// the screen-space trace needs the full tile on Wave32 and has the guarded read of LDS[0]
+/// (VODKA #468).
 #[test]
-fn local_shadow_tiles_use_wave_wide_with_the_trace_lds_guard() {
+fn local_shadow_tiles_keep_lane_pairs_with_the_trace_lds_guard() {
     use super::by_hash::Rule;
     let whole: &[(u64, Rule)] = include!("by_hash/whole.rs");
     let idle: &[u64] = include!("by_hash/idle_lds_reads.rs");
-    for (hash, guard) in [(0x2620_6188_6907_2a85, false), (0xeb9a_057a_81d1_8c42, true)] {
-        let rule = whole.iter().find(|e| e.0 == hash).map(|e| e.1);
-        assert_eq!(rule, Some(Rule::WaveWide), "{hash:016x}");
+    for (hash, rule, guard) in [
+        (0x2620_6188_6907_2a85, Rule::LanePairs, false),
+        (0xeb9a_057a_81d1_8c42, Rule::WaveWide, true),
+    ] {
+        let found = whole.iter().find(|e| e.0 == hash).map(|e| e.1);
+        assert_eq!(found, Some(rule), "{hash:016x}");
         assert_eq!(idle.contains(&hash), guard, "{hash:016x}");
     }
 }

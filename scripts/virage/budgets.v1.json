@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "routes": {
+    "jason-house": {
+      "seconds": 46,
+      "h50": 1.5,
+      "h100": 0,
+      "p95": 8,
+      "p99": 12,
+      "p999": 15,
+      "fpsDrop": 3,
+      "rtPeak": 150,
+      "rtMedian": 150,
+      "bindPeak": 60,
+      "bindMedian": 60,
+      "descriptor": 85
+    },
+    "vice-city-downtown-1": {
+      "seconds": 60,
+      "h50": 2,
+      "h100": 0,
+      "p95": 8,
+      "p99": 12,
+      "p999": 15,
+      "fpsDrop": 3,
+      "rtPeak": 150,
+      "rtMedian": 150,
+      "bindPeak": 60,
+      "bindMedian": 60,
+      "descriptor": 85
+    },
+    "fast-drive": {
+      "seconds": 172,
+      "h50": 3,
+      "h100": 0.5,
+      "p95": 8,
+      "p99": 12,
+      "p999": 15,
+      "fpsDrop": 3,
+      "rtPeak": 150,
+      "rtMedian": 150,
+      "bindPeak": 60,
+      "bindMedian": 60,
+      "descriptor": 85
+    },
+    "rain-day-night": {
+      "seconds": 45,
+      "h50": 1.5,
+      "h100": 0,
+      "p95": 8,
+      "p99": 12,
+      "p999": 15,
+      "fpsDrop": 3,
+      "rtPeak": 150,
+      "rtMedian": 150,
+      "bindPeak": 60,
+      "bindMedian": 60,
+      "descriptor": 85
+    }
+  }
+}

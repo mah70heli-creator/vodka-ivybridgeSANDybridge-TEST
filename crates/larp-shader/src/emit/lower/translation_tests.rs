@@ -8,7 +8,7 @@ use crate::emit::validator::Validator;
 use crate::ir;
 use crate::native::{HwStage, StageIo};
 
-// Evaluate the short, straight-line expressions emitted by the two helpers
+// Evaluate the short, straight-line expressions emitted by the helpers
 // below. LLVM operand IDs count back from the next value. Keep raw bits so
 // sign, NaN payload and the two zeros are observable without a GPU.
 fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32 {
@@ -33,9 +33,12 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
             }
             (12, 2) if ops[2] == super::Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
             (12, 2) if ops[2] == super::Bin::Add as u64 => (f(0) + f(1)).to_bits(),
+            (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
             (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
             (12, 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
             (12, 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::NE) => u32::from(read(0) != read(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::EQ) => u32::from(read(0) == read(1)),
             (12, 29) => read(usize::from(read(2) == 0)),
             (12, 34) if read(4) == 27 => f(5).floor().to_bits(),
             (12, 10) => return,
@@ -48,6 +51,84 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
         super::V::Inst(i) => values[constants + i as usize],
         super::V::Const(i) => values[i as usize],
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn water_fallback_uses_the_guided_taps_ray_flag() {
+    for (id, accepted) in [
+        (0, 1),
+        (0x1fff_ffff, 1),
+        (0x2000_0000, 0),
+        (0x2000_0001, 0),
+        (0xdfff_ffff, 1),
+        (0xffff_ffff, 0),
+    ] {
+        let actual = scalar_bits(|s, c| {
+            let id = s.m.i32(id);
+            super::water_ray_accepted(s, c, id)
+        });
+        assert_eq!(actual, accepted, "ray ID {id:#x}");
+    }
+}
+
+#[test]
+fn heap_load_kind_guards_raw_and_constant_reads_on_radeon() {
+    use crate::emit::{SLOT_STRIDE_CBV, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+    for (amd, word, expected) in [
+        (true, 0, (0, 0)),
+        (true, SLOT_STRIDE_CBV, (0, 1)),
+        (true, 1, (1, 0)),
+        (true, 2048, (1, 0)),
+        (true, VIEW_INTEGER | VIEW_SIGNED | 4, (1, 0)),
+        (false, 0, (0, 1)),
+        (false, 16, (1, 0)),
+    ] {
+        let evaluate = |cbv: bool| {
+            scalar_bits(|s, c| {
+                let word = s.m.i32(word);
+                let mask = s.m.i32(VIEW_STRIDE_BITS);
+                let stride = s.m.bin(c, super::Bin::And, word, mask);
+                let (raw, marker) = super::heap_load_kind(s, c, stride, amd);
+                if cbv {
+                    s.m.cmp(c, super::pred::EQ, stride, marker)
+                } else {
+                    raw
+                }
+            })
+        };
+        assert_eq!((evaluate(false), evaluate(true)), expected, "amd={amd}, word={word:#x}");
+    }
+}
+
+#[test]
+fn explicit_format_buffer_loads_use_the_raw_heap_guard() {
+    use crate::emit::SLOT_STRIDE_CBV;
+    // GFX10 format 1 is R8_UNORM. A four-channel read also synthesizes
+    // alpha, so the guard must cover conversion as well as the raw read.
+    assert!(super::raw_buffer_handle(true, Some(1)));
+    assert!(super::raw_buffer_handle(false, None));
+    assert!(!super::raw_buffer_handle(true, None));
+
+    for (stride, active, expected) in [
+        (0, None, 0),
+        (SLOT_STRIDE_CBV, None, 0),
+        (1, None, 1),
+        (4, Some(false), 0),
+        (4, Some(true), 1),
+        (0, Some(true), 0),
+        (SLOT_STRIDE_CBV, Some(true), 0),
+    ] {
+        let actual = scalar_bits(|s, c| {
+            let stride = s.m.i32(stride);
+            let active = active.map(|enabled| {
+                let flag = s.m.i32(u32::from(enabled));
+                let zero = s.m.i32(0);
+                s.m.cmp(c, super::pred::NE, flag, zero)
+            });
+            super::raw_heap_load_guard(s, c, stride, active)
+        });
+        assert_eq!(actual, expected, "stride={stride}, active={active:?}");
     }
 }
 
@@ -149,6 +230,90 @@ fn modifiers_follow_sdwa_and_dpp_and_keep_output_clamp() {
     let [lo, hi] = vop3(0x101, 0, 257, 258, 106);
     let clamped = emit_image_load_cs(&[cmp, lo | 1 << 15, hi | 1 << 29]);
     assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
+}
+
+// hodenbaer's cube-gradient regression from #1498 (8ebc2323).
+#[test]
+fn cube_gradient_sampling_clamps_the_level_only_for_image_sample_d_cl() {
+    // Track the explicit LOD operand of SampleLevel through the generated DXIL.
+    // A maximum of the two gradients already exists in both variants.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Value {
+        Other,
+        Bits(u64),
+        Log,
+        Clamped,
+    }
+    let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+    for (a16, clamp) in [(false, false), (true, false), (false, true), (true, true)] {
+        // The last address carries a distinctive 2.5 minimum, in v8 or
+        // the upper half of v4 beside face zero for packed coordinates.
+        let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+        let minimum = 2.5f32.to_bits();
+        if a16 {
+            body.extend([vop1(1, 4, 255), 0x4100_0000]);
+        } else {
+            body.extend((0..3).map(|i| vop1(1, 5 + i, u16::from(i))));
+            body.extend([vop1(1, 8, 255), minimum]);
+        }
+        let op = if clamp { 0x23 } else { 0x22 };
+        body.extend([
+            0x3c << 26 | op << 18 | 1 << 8 | 3 << 3,
+            u32::from(a16) << 30 | 3 << 21 | 4 << 16 | 1,
+        ]);
+        let mut native = image_program(&body);
+        native.vgprs = 12;
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let mut dxil = emit_program(&native, &p);
+        let mut values = Vec::new();
+        let mut level = None;
+        dxil_records(&dxil, |block, code, ops| {
+            if level.is_some() {
+                return;
+            }
+            let read = |i: usize| values[values.len() - ops[i] as usize];
+            let value = match (block, code) {
+                (11, 4) => Value::Bits(ops[0] >> 1),
+                (11, 6) => Value::Bits(ops[0]),
+                (11, 3 | 7) => Value::Other,
+                (12, 1 | 10 | 11) => return,
+                // With constant folding off, the high half is unpacked in DXIL.
+                (12, 2) => match (ops[2], read(0), read(1)) {
+                    (op, Value::Bits(x), Value::Bits(n)) if op == super::Bin::LShr as u64 => {
+                        Value::Bits(x >> (n & 31))
+                    }
+                    (op, Value::Bits(x), Value::Bits(y)) if op == super::Bin::And as u64 => {
+                        Value::Bits(x & y)
+                    }
+                    _ => Value::Other,
+                },
+                (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
+                (12, 34) => match read(4) {
+                    Value::Bits(23) => Value::Log,
+                    Value::Bits(131) if read(5) == Value::Bits(0x4100) => {
+                        Value::Bits(minimum.into())
+                    }
+                    Value::Bits(35) if read(5) == Value::Log => {
+                        assert_eq!(read(6), Value::Bits(minimum.into()), "a16={a16}");
+                        Value::Clamped
+                    }
+                    Value::Bits(62) => {
+                        level = Some(read(ops.len() - 1));
+                        return;
+                    }
+                    _ => Value::Other,
+                },
+                (12, _) => Value::Other,
+                _ => return,
+            };
+            values.push(value);
+        });
+        let expected = if clamp { Value::Clamped } else { Value::Log };
+        assert_eq!(level, Some(expected), "a16={a16}, clamp={clamp}");
+        if let Some(v) = &mut validator {
+            v.validate(&mut dxil).expect("cube gradient DXIL");
+        }
+    }
 }
 
 #[test]

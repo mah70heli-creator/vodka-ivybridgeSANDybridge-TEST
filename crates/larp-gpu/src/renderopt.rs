@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
 fn enabled(var: &str) -> bool {
     // The other render options remain opt-in. They are independent of slot locking.
@@ -17,6 +17,15 @@ pub(crate) fn release_held() -> bool {
 // Streaming bursts can touch several thousand descriptors in one drain.
 // Allocate the padded locks directly on the heap (256 KiB at most).
 const STRIPES: usize = 4096;
+
+#[inline]
+fn stripe_at(index: u32, len: usize) -> usize {
+    if len == STRIPES {
+        (index.wrapping_mul(0x9e37_79b1) >> (u32::BITS - STRIPES.ilog2())) as usize
+    } else {
+        index as usize % len
+    }
+}
 
 #[repr(align(64))]
 struct Stripe(Mutex<()>);
@@ -65,23 +74,21 @@ impl Made {
     }
 
     pub(crate) fn lock(&self, index: u32) -> MadeSlot<'_> {
-        let index = index as usize;
         match self {
-            Self::Single(keys) => MadeSlot::Single(lock(keys), index),
+            Self::Single(keys) => MadeSlot::Single(lock(keys), index as usize),
             Self::Striped(table) => MadeSlot::Striped {
-                _lock: lock(&table.locks[index % STRIPES].0),
-                key: &table.keys[index],
+                _lock: lock(&table.locks[stripe_at(index, table.locks.len())].0),
+                key: &table.keys[index as usize],
             },
         }
     }
 
     pub(crate) fn try_lock(&self, index: u32) -> Option<MadeSlot<'_>> {
-        let index = index as usize;
         match self {
-            Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, index)),
+            Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, index as usize)),
             Self::Striped(table) => Some(MadeSlot::Striped {
-                _lock: try_lock(&table.locks[index % STRIPES].0)?,
-                key: &table.keys[index],
+                _lock: try_lock(&table.locks[stripe_at(index, table.locks.len())].0)?,
+                key: &table.keys[index as usize],
             }),
         }
     }
@@ -105,7 +112,27 @@ impl MadeSlot<'_> {
 
 #[cfg(test)]
 mod made_tests {
-    use super::{Made, STRIPES};
+    use super::{Made, STRIPES, stripe_at};
+
+    #[test]
+    fn hashed_4096_stripes_spread_power_of_two_strides_and_match_lock_try_lock() {
+        for stride in [64, 4096] {
+            let mut seen = [false; STRIPES];
+            for i in 0..256 {
+                seen[stripe_at(i * stride, STRIPES)] = true;
+            }
+            assert!(seen.into_iter().filter(|&hit| hit).count() > 200);
+        }
+        for len in [17, STRIPES + 1] {
+            let made = Made::with_stripes(len, true);
+            for i in 0..len as u32 {
+                let guard = made.lock(i);
+                assert!(made.try_lock(i).is_none());
+                drop(guard);
+                assert!(made.try_lock(i).is_some());
+            }
+        }
+    }
 
     #[test]
     fn unrelated_slots_can_progress_without_exposing_a_write_in_flight() {
@@ -115,7 +142,7 @@ mod made_tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 assert!(made.try_lock(0).is_none());
-                assert!(made.try_lock(STRIPES as u32).is_none());
+                assert!(made.try_lock(STRIPES as u32).is_some());
                 made.try_lock(1).expect("independent slot").set(123);
             });
         });
@@ -164,12 +191,14 @@ impl Mirror {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
             .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
-            .then(|| {
-                Box::new(Self {
-                    strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
-                    buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-                })
-            })
+            .then(|| Box::new(Self::allocate(words, slots)))
+    }
+
+    pub(crate) fn allocate(words: usize, slots: usize) -> Self {
+        Self {
+            strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
+            buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
     }
 
     /// Only the slot's holder writes its word, both here and in the WC mapping.
@@ -201,7 +230,7 @@ const MOST_OBJECTS: usize = 16_384;
 const MOST_BYTES: u64 = 64 << 20;
 const SLICE: usize = 256;
 
-struct Reaped {
+pub(crate) struct Reaped {
     resource: ID3D12Resource,
     bytes: u64,
 }
@@ -221,17 +250,18 @@ static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
 });
 static WAKE: Condvar = Condvar::new();
 
-fn last_bytes(resource: &ID3D12Resource) -> u64 {
-    if crate::host::references(resource) != 1 {
-        return 0;
+impl Reaped {
+    pub(crate) fn new(resource: ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Self {
+        let bytes = if crate::host::references(&resource) != 1 {
+            0
+        } else if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            desc.Width
+        } else {
+            let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
+            texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
+        };
+        Self { resource, bytes }
     }
-    // SAFETY: a live resource.
-    let desc = unsafe { resource.GetDesc() };
-    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        return desc.Width;
-    }
-    let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
-    texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
 }
 
 fn reaper() {
@@ -257,7 +287,6 @@ fn reaper() {
         for item in slice.drain(..) {
             drop(item.resource);
         }
-        crate::host::invalidate_target_views();
         {
             let mut backlog = lock(&BACKLOG);
             backlog.objects -= count;
@@ -269,11 +298,7 @@ fn reaper() {
 
 /// Drop fence-complete resources on the worker whenever its backlog has
 /// room. A full backlog or unavailable worker falls back to dropping here.
-pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
-    let mut resources = resources.into_iter().peekable();
-    if resources.peek().is_none() {
-        return;
-    }
+pub(crate) fn reap(items: Vec<Reaped>) {
     static STARTED: OnceLock<bool> = OnceLock::new();
     if !*STARTED.get_or_init(|| {
         std::thread::Builder::new()
@@ -286,12 +311,6 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
     }) {
         return;
     }
-    let items: Vec<_> = resources
-        .map(|resource| Reaped {
-            bytes: last_bytes(&resource),
-            resource,
-        })
-        .collect();
     let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
     for item in items {

@@ -871,12 +871,23 @@ void comp_main()
                                         {
                                             _q1_hit = _q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                             _q1_t = _q1.CommittedRayT();
-                                            _q1_front = _q1.CommittedTriangleFrontFace();
-                                            _q1_bary = _q1.CommittedTriangleBarycentrics();
-                                            _q1_contribution = _q1_hit ? _q1.CommittedInstanceContributionToHitGroupIndex() : 0u;
-                                            _q1_instance_index = _q1_hit ? _q1.CommittedInstanceIndex() : 0u;
-                                            _q1_geometry = _q1_hit ? (_q1.CommittedGeometryIndex() << 8u) : 0u;
-                                            _q1_primitive = _q1_hit ? _q1.CommittedPrimitiveIndex() : 0u;
+                                            [branch]
+                                            if (_q1_hit)
+                                            {
+                                                _q1_front = _q1.CommittedTriangleFrontFace();
+                                                _q1_bary = _q1.CommittedTriangleBarycentrics();
+                                                _q1_contribution = _q1.CommittedInstanceContributionToHitGroupIndex();
+                                                _q1_instance_index = _q1.CommittedInstanceIndex();
+                                                _q1_geometry = _q1.CommittedGeometryIndex() << 8u;
+                                                _q1_primitive = _q1.CommittedPrimitiveIndex();
+                                            }
+                                            else
+                                            {
+                                                _q1_contribution = 0u;
+                                                _q1_instance_index = 0u;
+                                                _q1_geometry = 0u;
+                                                _q1_primitive = 0u;
+                                            }
                                         }
                                         _4505 = _2730;
                                         _4506 = _q1_count;

@@ -27,10 +27,12 @@ pub struct Definition {
     launch_only: bool,
 }
 
+fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
+    SETTINGS.iter().filter(|def| !def.ini_only())
+}
+
 pub fn definitions() -> Vec<Definition> {
-    SETTINGS
-        .iter()
-        .filter(|def| !def.ini_only())
+    launcher_settings()
         .map(|def| Definition {
             key: def.key,
             label: def.label,
@@ -53,7 +55,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
-    if value.eq_ignore_ascii_case(DEFAULT) {
+    if def.is_default_value(value) {
         return Some(DEFAULT);
     }
     def.choices
@@ -68,16 +70,14 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
         .map(|choice| choice.text)
 }
 
-fn parse(text: &str) -> Values {
+pub(crate) fn parse(text: &str) -> Values {
     let mut values = Values::new();
     for (key, value) in text
         .trim_start_matches('\u{feff}')
         .lines()
         .filter_map(entry)
     {
-        if let Some(def) = SETTINGS
-            .iter()
-            .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
+        if let Some(def) = launcher_settings().find(|def| !def.at_launch() && def.key == key)
             && let Some(value) = parse_value(def, value)
         {
             if value == DEFAULT {
@@ -99,6 +99,49 @@ pub fn read_optional(path: &Path) -> Result<String> {
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    persist_staged(stage_write(path, data)?, path, || Ok(()))
+}
+
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 7cfbd14 (GPL-3.0-or-later).
+// A scanner can briefly hold the destination open after a read. Keep the
+// synced file and recheck any concurrent edits before each replacement.
+pub(crate) fn persist_staged(
+    file: tempfile::NamedTempFile,
+    path: &Path,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    retry_persist(
+        file,
+        path,
+        |_| check(),
+        |file| file.persist(path),
+        std::thread::sleep,
+    )
+}
+
+fn retry_persist(
+    mut file: tempfile::NamedTempFile,
+    path: &Path,
+    mut check: impl FnMut(&mut tempfile::NamedTempFile) -> Result<()>,
+    mut persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<()> {
+    let mut retries = 20;
+    loop {
+        check(&mut file)?;
+        match persist(file) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                file = e.file;
+                retries -= 1;
+                sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.error).with_context(|| format!("Replacing {}", path.display())),
+        }
+    }
+}
+
+pub fn stage_write(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -107,9 +150,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
-    file.persist(path)
-        .with_context(|| format!("Replacing {}", path.display()))?;
-    Ok(())
+    Ok(file)
 }
 
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
@@ -120,6 +161,69 @@ pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
 }
 
+pub(crate) use crate::budget::vram::VramObserved;
+
+pub(crate) fn load_vram_observed(data_dir: &Path) -> Option<VramObserved> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024;
+    let file = path(data_dir).with_file_name("vram-observed.json");
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let file = fs::File::open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let o: VramObserved =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()?;
+    (o.schema == 1
+        && o.windows >= 3
+        && o.median_budget_mb > 0
+        && o.median_used_mb <= o.peak_used_mb
+        && o.total_samples >= o.windows
+        && o.over_target_samples <= o.total_samples
+        && !o.gpu.trim().is_empty()
+        && !o.driver_version.trim().is_empty())
+    .then_some(o)
+}
+
+#[test]
+fn last_run_requires_a_bounded_valid_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = path(dir.path()).with_file_name("vram-observed.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut record = serde_json::to_value(crate::budget::vram::Settings::default()).unwrap();
+    record.as_object_mut().unwrap().extend(
+        serde_json::json!({
+            "schema": 1, "windows": 3, "gpu": "RTX 3070", "driverVersion": "1.2.3.4",
+            "peakUsedMb": 6700, "medianUsedMb": 6400, "medianBudgetMb": 6900,
+            "maxPressureLevel": 1, "overTargetSamples": 0, "totalSamples": 900
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    fs::write(&file, format!("\u{feff}{record}")).unwrap();
+    assert_eq!(
+        load_vram_observed(dir.path()).unwrap().median_budget_mb,
+        6900
+    );
+    for bad in [
+        format!("{record}{}", " ".repeat(65536)),
+        "{".into(),
+        record.to_string().replace("\"windows\":3", "\"windows\":2"),
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert!(load_vram_observed(dir.path()).is_none());
+    }
+}
+
 fn comment_only(line: &str) -> Option<String> {
     let (_, value) = line.split_once('=')?;
     let i = value.find([';', '#'])?;
@@ -127,23 +231,22 @@ fn comment_only(line: &str) -> Option<String> {
     Some(format!("{leading}{}", &value[i..]))
 }
 
+pub(crate) fn valid_choice(def: &title::Setting, value: &str) -> bool {
+    value == DEFAULT || def.choices.iter().any(|choice| choice.text == value)
+}
+
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
-    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
+    let defs: HashMap<_, _> = launcher_settings().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
         ensure!(!def.at_launch(), "{key} is a launch setting");
-        ensure!(
-            value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
-            "Invalid value for {}",
-            def.label
-        );
+        ensure!(valid_choice(def, value), "Invalid value for {}", def.label);
     }
 
-    let (bom, source) = text
-        .strip_prefix('\u{feff}')
-        .map_or(("", text), |source| ("\u{feff}", source));
+    let source = text.trim_start_matches('\u{feff}');
+    let bom = &text[..text.len() - source.len()];
     let newline = if source.contains("\r\n") || source.is_empty() {
         "\r\n"
     } else {
@@ -200,7 +303,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             }
         } else if def.at_launch()
             || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
+            || def.is_default_value(value)
         {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
@@ -211,8 +314,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     }
 
     for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
-        let additions: Vec<_> = SETTINGS
-            .iter()
+        let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
                 (def.page == page && value != DEFAULT && !written.contains(def.key))
@@ -251,12 +353,48 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     Ok(format!("{bom}{}{newline}", out.join(newline)))
 }
 
+pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
+    let mut changes: Values = launcher_settings()
+        .filter(|def| !def.at_launch())
+        .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
+        .collect();
+    changes.extend(values.clone());
+    rewrite(text, &changes)
+}
+
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     let path = path(data_dir);
-    let before = read_optional(&path)?;
-    let after = rewrite(&before, changes)?;
-    if before != after || !path.exists() {
-        atomic_write(&path, after.as_bytes())?;
+    save_with(&path, changes, |file| file.persist(&path))
+}
+
+fn save_with(
+    path: &Path,
+    changes: &Values,
+    persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
+) -> Result<Values> {
+    let mut before = read_optional(path)?;
+    let mut after = rewrite(&before, changes)?;
+    if before != after || !path.try_exists()? {
+        let mut merges = 0;
+        retry_persist(
+            stage_write(path, after.as_bytes())?,
+            path,
+            |staged| loop {
+                // F10 writes outside the launcher's lock. Recheck after each
+                // sync and sharing violation, including a sync after a merge.
+                let latest = read_optional(path)?;
+                if latest == before {
+                    return Ok(());
+                }
+                ensure!(merges < 4, "Settings keep changing. Please retry the save.");
+                merges += 1;
+                before = latest;
+                after = rewrite(&before, changes)?;
+                *staged = stage_write(path, after.as_bytes())?;
+            },
+            persist,
+            std::thread::sleep,
+        )?;
     }
     Ok(parse(&after))
 }
@@ -264,6 +402,107 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_and_rewrites_bom_prefixed_first_ini_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = "\u{feff}\u{feff}frame_rate = 30\n";
+        atomic_write(&path(dir), original.as_bytes()).unwrap();
+        assert_eq!(load(dir).unwrap()["frame_rate"], "30");
+        let values = save(dir, &Values::from([("frame_rate".into(), "40".into())])).unwrap();
+        assert_eq!(values["frame_rate"], "40");
+        assert_eq!(fs::read_to_string(path(dir)).unwrap(), original.replace("30", "40"));
+    }
+
+    #[test]
+    fn persist_retries_only_permission_denied_and_keeps_the_staged_file() {
+        use std::io::ErrorKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        for (kind, failures, retries) in [
+            (ErrorKind::PermissionDenied, 20, 20),
+            (ErrorKind::PermissionDenied, 21, 20),
+            (ErrorKind::InvalidInput, 1, 0),
+        ] {
+            let (mut checks, mut attempts, mut waits) = (0, 0, 0);
+            let result = retry_persist(
+                stage_write(&path, b"saved").unwrap(),
+                &path,
+                |_| {
+                    checks += 1;
+                    Ok(())
+                },
+                |file| {
+                    attempts += 1;
+                    if attempts <= failures {
+                        Err(tempfile::PersistError { file, error: kind.into() })
+                    } else {
+                        file.persist(&path)
+                    }
+                },
+                |delay| {
+                    assert_eq!(delay, std::time::Duration::from_millis(25));
+                    waits += 1;
+                },
+            );
+            assert_eq!((checks, attempts, waits), (retries + 1, retries + 1, retries));
+            if failures == retries {
+                result.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"saved");
+            } else {
+                assert_eq!(result.unwrap_err().downcast::<std::io::Error>().unwrap().kind(), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_edit_stops_a_pending_persist_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, b"original").unwrap();
+        let result = retry_persist(
+            stage_write(&path, b"staged").unwrap(),
+            &path,
+            |_| {
+                ensure!(fs::read(&path)? == b"original", "bindings-changed");
+                Ok(())
+            },
+            |file| Err(tempfile::PersistError { file, error: std::io::ErrorKind::PermissionDenied.into() }),
+            |_| fs::write(&path, b"edited").unwrap(),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "bindings-changed");
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn save_merges_an_f10_edit_during_a_replacement_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path(dir.path());
+        atomic_write(&path, b"frame_rate = 30\nmotion_blur = on\n").unwrap();
+        let changes = Values::from([("frame_rate".into(), "40".into())]);
+        let mut attempts = 0;
+        let saved = save_with(&path, &changes, |file| {
+            attempts += 1;
+            if attempts == 1 {
+                fs::write(&path, "frame_rate = 30\nmotion_blur = off ; F10\n").unwrap();
+                return Err(tempfile::PersistError {
+                    file,
+                    error: std::io::ErrorKind::PermissionDenied.into(),
+                });
+            }
+            file.persist(&path)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(saved["frame_rate"], "40");
+        assert_eq!(saved["motion_blur"], "off");
+        assert_eq!(saved, load(dir.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "frame_rate = 40\nmotion_blur = off ; F10\n"
+        );
+    }
 
     #[test]
     fn first_person_fov_has_a_distinct_default_and_preserves_camera_mode() {
@@ -284,13 +523,98 @@ mod tests {
     }
 
     #[test]
-    fn ini_only_warp_is_preserved_but_unavailable_to_the_launcher() {
-        let text = "[picture]\nframe_warp = on ; local experiment\n";
-        assert!(definitions().iter().all(|d| d.key != "frame_warp"));
-        assert!(!parse(text).contains_key("frame_warp"));
-        let changes = Values::from([("reflex".into(), "on".into())]);
-        assert!(rewrite(text, &changes).unwrap().contains("frame_warp = on ; local experiment"));
-        assert!(rewrite(text, &Values::from([("frame_warp".into(), "on".into())])).is_err());
+    fn frame_warp_and_neural_scale_round_trip_in_picture_settings() {
+        let warp = "frame_warp";
+        let scale = "neural_rendering_scale";
+        let def = definitions().into_iter().find(|d| d.key == warp).unwrap();
+        assert_eq!(def.default_detail, Some("off"));
+        assert_eq!(def.choices, ["off", "on"]);
+        assert_eq!(parse("neural_rendering_scale = 0.25")[scale], "25%");
+        let changes = Values::from([(warp.into(), "on".into()), (scale.into(), "25%".into())]);
+        let text = rewrite("", &changes).unwrap();
+        assert!(text.starts_with("[picture]"));
+        assert_eq!(parse(&text), changes);
+        let text = text.replace("frame_warp = on", "frame_warp = on ; local experiment");
+        let reset = Values::from([(warp.into(), "off".into()), (scale.into(), DEFAULT.into())]);
+        let saved = rewrite(&text, &reset).unwrap();
+        assert!(saved.contains("frame_warp = off ; local experiment"));
+        assert_eq!(parse(&saved), Values::from([(warp.into(), "off".into())]));
+        for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
+            assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
+        }
+    }
+
+    #[test]
+    fn stick_response_round_trips_in_picture_and_resets_without_losing_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        assert!(load(dir.path()).unwrap().is_empty());
+        let original = concat!(
+            "; keep this profile\r\n[picture]\r\n",
+            "frame_rate = 60 # cap\r\n",
+            "[other]\r\ncustom = untouched ; note\r\n",
+        );
+        atomic_write(&file, original.as_bytes()).unwrap();
+        let edits = Values::from([
+            ("left_stick_sensitivity".into(), "25%".into()),
+            ("left_stick_curve".into(), "quadratic".into()),
+            ("right_stick_sensitivity".into(), "175%".into()),
+            ("right_stick_curve".into(), "linear".into()),
+        ]);
+        let mut expected = edits.clone();
+        expected.insert("frame_rate".into(), "60".into());
+        assert_eq!(save(dir.path(), &edits).unwrap(), expected);
+        assert_eq!(load(dir.path()).unwrap(), expected);
+        let saved = fs::read_to_string(&file).unwrap();
+        let (_, section) = saved.split_once("[picture]\r\n").unwrap();
+        let (picture, _) = section.split_once("[other]").unwrap();
+        for (key, value) in &edits {
+            let entry = format!("{key} = {value}");
+            assert!(picture.lines().any(|line| line == entry), "{entry}");
+        }
+
+        let reset = edits
+            .keys()
+            .map(|key| (key.clone(), DEFAULT.into()))
+            .collect();
+        assert_eq!(save(dir.path(), &reset).unwrap(), parse(original));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn stick_defaults_and_invalid_values_do_not_create_overrides() {
+        let defs = definitions();
+        for (key, default, invalid) in [
+            ("left_stick_sensitivity", "100%", "30%"),
+            ("left_stick_curve", "linear", "cubic"),
+            ("right_stick_sensitivity", "100%", "201%"),
+            ("right_stick_curve", "linear", "2"),
+        ] {
+            let def = defs.iter().find(|d| d.key == key).unwrap();
+            assert_eq!(def.default_detail, Some(default), "{key}");
+            assert!(!def.advanced && !def.launch_only, "{key}");
+            let change = |value: &str| Values::from([(key.into(), value.into())]);
+            let saved = rewrite("", &change(default)).unwrap();
+            assert_eq!(parse(&saved), change(default));
+            for value in [DEFAULT, invalid] {
+                let text = format!("[picture]\n{key} = {value}\n");
+                assert!(parse(&text).is_empty(), "{key} = {value}");
+            }
+            assert!(rewrite(&saved, &change(invalid)).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn upscaler_auto_is_unpinned_and_performance_remains_explicit() {
+        let key = "upscaler_mode";
+        assert!(definitions().iter().find(|d| d.key == key).unwrap().default_detail.is_none());
+        let text = "upscaler = off\nupscaler_mode = performance\nupscaler_mode = Auto\n";
+        assert!(!parse(text).contains_key(key));
+        let explicit = rewrite(text, &Values::from([(key.into(), "performance".into())])).unwrap();
+        assert_eq!(parse(&explicit)[key], "performance");
+        let reset = rewrite(&explicit, &Values::from([(key.into(), DEFAULT.into())])).unwrap();
+        assert!(!reset.contains(key));
+        assert_eq!(parse(&reset)["upscaler"], "off");
     }
 
     #[test]

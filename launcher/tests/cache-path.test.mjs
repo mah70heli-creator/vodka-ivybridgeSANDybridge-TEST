@@ -1,20 +1,17 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 import { pathFields, gameTabPathKeys } from '../src/controls.ts'
 
 // Run delegated handlers and readiness redraws against deferred IPC, without Tauri.
-const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['launchProcess', 'saveConfig', 'wireEvents', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
+const names = ['launchProcess', 'saveConfig', 'wireEvents', 'handleBindingClick', 'handleBindingChange', 'handleBindingRange', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
   'refreshReady', 'pathIndicator', 'renderPathSettingRow', 'replaceContent']
-const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(ts.transpileModule(handlers.map(node => node.getText(main)).join('\n'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText, { filename: 'main.ts:cache-path' })
+const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:cache-path' })
 
 function fixture() {
   const events = {}, capture = {}, checks = [], opened = [], saves = []
@@ -28,10 +25,10 @@ function fixture() {
   const button = Object.assign(new HTMLElement({ action: 'open-cache' }), { id: 'open-cache', isConnected: true })
   const label = {}, dot = {}
   const state = {
-    pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
+    requiredSetupFailure: () => undefined, pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
     config: { paths: { cacheDir: input.value } }, ready: false, pathsReady: () => true,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,
-    tab: 'Settings', settingsTab: 'game', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,
+    tab: 'Settings', settingsTab: 'launcher', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,
     el: id => ({ 'path-cacheDir': input, 'open-cache': button, 'path-state-cacheDir': label, 'path-dot-cacheDir': dot })[id],
     app: { addEventListener(type, handler) { events[type] = handler } },
     document: { addEventListener(type, handler) { capture[type] = handler }, querySelectorAll: () => [] },
@@ -39,7 +36,7 @@ function fixture() {
     drawSettingsTabContent() { button.isConnected = false },
     updateChrome() {}, setNotice(message) { state.notice = message },
     started: [], starting: false, runtimeBusy: false, modsBusy: false, telemetry: {},
-    resetLiveMetrics() {}, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
+    setPlayWhenDone() {}, resetLiveMetrics() {}, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
     cacheWrite: undefined, structuredClone, configQueue: Promise.resolve(), savingCount: 0,
     updateSyncPill() {}, flashSaved() {}, reportSaveFailure(error) { state.notice = error },
     open: () => state.pick,
@@ -287,6 +284,32 @@ test('launch waits for the latest cache folder or cancels if it fails or changes
     await launch
     assert.deepEqual(s.started, result === 'success' ? ['F:/second'] : [])
     assert.equal(s.starting, false)
+  }
+})
+
+test('a cache error that arrives before the launch click stays visible and the next launch can retry', async () => {
+  for (const kind of ['play', 'shaders']) {
+    for (const failure of ['validation', 'save']) {
+      const s = fixture()
+      let resets = 0
+      s.resetLiveMetrics = () => { resets++ }
+      s.press('F:/bad')
+      if (failure === 'validation') s.checks[0].reject('invalid folder')
+      else {
+        s.checks[0].resolve()
+        s.write = Promise.reject('cannot save')
+      }
+      await tick()
+      const message = failure === 'validation' ? 'invalid folder' : 'cannot save'
+      assert.equal(s.notice, message)
+      await s.launchProcess(kind)
+      assert.deepEqual(s.started, [])
+      assert.equal(s.notice, message)
+      assert.equal(resets, 0, 'keep the previous result until a process starts')
+      await s.launchProcess(kind)
+      assert.deepEqual(s.started, ['F:/old'])
+      assert.equal(s.notice, undefined)
+    }
   }
 })
 

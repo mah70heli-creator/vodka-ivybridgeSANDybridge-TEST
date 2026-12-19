@@ -1,0 +1,86 @@
+/* The VRAM card: how much the current settings use, and on request what uses it. */
+.fit-meter {
+  --fit: var(--fg);
+  padding: 12px 18px 15px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px var(--border);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.fit-meter:is(.tight, .over) { --fit: var(--warn); }
+.fit-meter #vram-toggle {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  border-radius: 4px;
+  font: 500 15px/1.45 var(--font-sans);
+}
+#vram-toggle strong { font-weight: 700; }
+.fit-range {
+  margin-inline-start: auto;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+.fit-range b { color: var(--fit); font-weight: 700; }
+#vram-toggle svg {
+  width: 15px;
+  height: 15px;
+  margin-inline-start: 8px;
+  color: var(--fg-muted);
+  transition: transform 0.2s;
+}
+#vram-toggle:hover svg { color: var(--fg); }
+.fit-meter.open #vram-toggle svg { transform: rotate(180deg); }
+
+.fit-track {
+  position: relative;
+  display: flex;
+  height: 6px;
+  margin-top: 9px;
+  border-radius: 3px;
+  background: var(--surface);
+}
+.fit-track i {
+  flex: none;
+  background: var(--fit);
+  transition: opacity 0.15s;
+}
+.fit-track i:first-child { border-start-start-radius: 3px; border-end-start-radius: 3px; }
+.fit-track i:last-child { border-start-end-radius: 3px; border-end-end-radius: 3px; }
+.fit-track [data-segment] { border-inline-end: 1px solid var(--bg-elevated); }
+.fit-track .fit-spread { opacity: 0.35; }
+.fit-track:has(.hot) i:not(.hot) { opacity: 0.28; }
+/* The most the game can use. */
+.fit-track::after {
+  content: "";
+  position: absolute;
+  inset-block: -4px;
+  inset-inline-start: var(--limit);
+  width: 3px;
+  margin-inline-start: -1px;
+  border-radius: 2px;
+  background: var(--fit);
+  box-shadow: 0 0 0 2px var(--bg-elevated);
+}
+
+.fit-uses { margin: 12px -8px -6px; }
+.fit-uses p { padding: 0 8px 4px; font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; }
+.fit-reason, .fit-hint { color: var(--fg-muted); }
+.fit-meter:is(.tight, .over) .fit-reason { color: var(--warn); font-weight: 600; }
+.fit-uses .fit-history { padding-top: 6px; color: var(--fg-muted); }
+.fit-uses button[data-use] {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--fg-muted);
+  font: 500 15px/1.45 var(--font-sans);
+}
+.fit-uses button[data-use]:hover { background: var(--surface); color: var(--fg); }
+.fit-uses bdi { color: var(--fg); font-weight: 600; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  .fit-track i, #vram-toggle svg { transition: none; }
+}

@@ -57,8 +57,10 @@ impl Kinds {
     }
 }
 
+// The root signature is made in code ([`root_signature`]), not embedded with
+// `[RootSignature(...)]`: Wine's `vkd3d-shader` compiler drops that
+// attribute, and `CreateRootSignature` on its blob fails.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -116,7 +118,6 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
@@ -172,6 +173,50 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// The 32-bit root constants at `b0`.
+const CONSTANTS: u32 = 16;
+/// The table's shader resource views, `t0..t5`, from its start.
+const SRVS: u32 = 6;
+/// The table's unordered access views, `u0..u4`, after the SRVs.
+const UAVS: u32 = 5;
+
+/// The root table's ranges, in the order [`make_views`] fills a slot.
+fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    [
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0),
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UAVS, SRVS),
+    ]
+}
+
+/// Root parameter 0: the constants; 1: the table over `ranges`.
+fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
+    [
+        crate::host::root_param_constants(0, CONSTANTS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ]
+}
+
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = ranges();
+    crate::host::root_signature_from_params(device, &params(&ranges))
+}
+
 struct Made {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -185,11 +230,9 @@ impl Made {
         let source = format!("{}{SOURCE}", kinds.defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
-        // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
+        let root = root_signature(device).map_err(|e| format!("root signature: {e}"))?;
+        // SAFETY: valid compiled DXBC blob; the root signature is live.
         unsafe {
-            let root: ID3D12RootSignature = device
-                .CreateRootSignature(0, &code)
-                .map_err(|e| format!("CreateRootSignature: {e}"))?;
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
@@ -513,7 +556,7 @@ fn make_views(
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
+            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(SRVS as usize + i));
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
@@ -522,7 +565,7 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; CONSTANTS as usize] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let flags = u32::from(hit) | (u32::from(reactive) << 1);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
@@ -572,7 +615,7 @@ pub(super) fn record(
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, CONSTANTS, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
@@ -591,6 +634,41 @@ mod tests {
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("RR convert HLSL must compile under FXC cs_5_1");
         assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn root_signature_is_made_in_code_and_matches_the_shader() {
+        // Wine's vkd3d-shader compiler drops an embedded root signature, so
+        // the shader must not depend on one.
+        assert!(!SOURCE.contains("RootSignature"));
+        for t in 0..SRVS {
+            assert_eq!(SOURCE.matches(&format!("register(t{t})")).count(), 1, "t{t}");
+        }
+        assert!(!SOURCE.contains(&format!("register(t{SRVS})")));
+        for u in 0..UAVS {
+            assert_eq!(SOURCE.matches(&format!("register(u{u})")).count(), 1, "u{u}");
+        }
+        assert!(!SOURCE.contains(&format!("register(u{UAVS})")));
+        assert_eq!(GUIDES.len(), UAVS as usize);
+
+        // The table as `make_views` fills a slot: the SRVs, then the UAVs.
+        let ranges = ranges();
+        let laid = |r: &D3D12_DESCRIPTOR_RANGE| (r.RangeType, r.NumDescriptors, r.OffsetInDescriptorsFromTableStart);
+        assert_eq!(laid(&ranges[0]), (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0));
+        assert_eq!(laid(&ranges[1]), (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UAVS, SRVS));
+        assert!(ranges.iter().all(|r| r.BaseShaderRegister == 0 && r.RegisterSpace == 0));
+
+        let params = params(&ranges);
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            ..Default::default()
+        };
+        let mut blob = None;
+        // SAFETY: `desc` points at the live `params` and `ranges`.
+        unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }
+            .expect("the RR convert root signature serializes");
+        assert!(blob.is_some());
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.

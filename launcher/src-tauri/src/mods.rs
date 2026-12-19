@@ -153,7 +153,7 @@ fn check_dir(dir: &Path) -> Result<bool> {
 
 fn runner(config: &Config) -> Result<&Path> {
     let exe = &config.paths.larp_exe;
-    let dir = exe.parent().context("Select vodka.exe first")?;
+    let dir = exe.parent().context("Choose the VODKA core in Settings → Launcher → Folders first.")?;
     ensure!(
         check_dir(dir)?
             && exe
@@ -166,6 +166,7 @@ fn runner(config: &Config) -> Result<&Path> {
             && metadata(exe)?.is_some_and(|m| m.is_file()),
         "Select an existing runner executable"
     );
+    crate::config::validate_runner_target(exe)?;
     Ok(dir)
 }
 
@@ -890,6 +891,20 @@ mod tests {
             );
             fs::write(self.root.join(PROXY), proxy).unwrap();
         }
+    }
+
+    #[test]
+    fn selecting_the_title_as_runner_cannot_create_its_mods_folder() -> Result<()> {
+        let mut f = Fixture::new();
+        let game = &f.config.paths.game_dir;
+        f.config.paths.larp_exe = game.join(crate::config::GAME_EXE);
+        fs::write(&f.config.paths.larp_exe, [])?;
+        assert!(open_target(&f.config, "default").is_err());
+        assert!(!game.join("mods").exists());
+        f.config.paths.larp_exe = game.join("portable.exe");
+        fs::write(&f.config.paths.larp_exe, [])?;
+        assert_eq!(open_target(&f.config, "default")?, game.join("mods"));
+        Ok(())
     }
 
     #[test]

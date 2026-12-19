@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" role="img" aria-label="VODKA"><style>
+@media (prefers-reduced-motion:no-preference){
+
+.h5-body{transform-origin:768px 726px;animation:h5-seat 365ms cubic-bezier(.2,.82,.22,1) backwards}
+.h5-cut{transform-box:fill-box;animation:h5-carve 423ms cubic-bezier(.24,.25,.24,1) backwards}
+@keyframes h5-seat{from{opacity:0;transform:translateY(16px) scale(.84)}to{opacity:1;transform:none}}
+@keyframes h5-carve{
+0%{clip-path:polygon(-10% -10%,4% -10%,27% 110%,-10% 110%)}
+
+
+100%{clip-path:polygon(-10% -10%,101% -10%,124% 110%,-10% 110%)}
+}
+
+}
+</style>
+<g class="mark" fill="#ff7412"><mask id="h5cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="h5-cut" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><g class="h5-body"><path mask="url(#h5cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></g></svg>

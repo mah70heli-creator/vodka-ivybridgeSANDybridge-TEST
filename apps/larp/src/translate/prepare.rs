@@ -1,17 +1,21 @@
 //! Offline shader preparation. Scan large files in windows and send distinct
-//! containers to workers as they are decoded. Only the scanner owns the hash set.
+//! containers to workers as they are decoded. Only the scanner owns container deduplication.
 use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use larp_gpu::pipeline::MemoryLimit;
 use larp_hle::modules::d3d12x;
 use larp_shader::HwStage;
 use larp_shader::emit::{self, host};
 
 use super::{VertexStubs, check_pipeline, lock, open_host, worker_threads};
+
+#[cfg(windows)]
+mod working_set;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum PrepareMode {
@@ -19,7 +23,7 @@ pub enum PrepareMode {
     Fast,
     /// Also warm compute and shaders from previously drawn graphics pipelines.
     Balanced,
-    /// Request a host pipeline for every successfully translated shader.
+    /// Warm a host pipeline for every successfully translated shader.
     Full,
 }
 
@@ -31,17 +35,308 @@ impl PrepareMode {
             Self::Full => true,
         }
     }
+
+    // Adapted from hodenbaer (6d68f383, #1430). A replacement can supply
+    // the stage, and only a definitive negative should bypass the driver.
+    fn check_resolved(
+        self,
+        stage: HwStage,
+        drawn: bool,
+        mesh_support: Option<bool>,
+        check: impl FnOnce() -> PipelineCheck,
+    ) -> PipelineCheck {
+        if !self.wants_pipeline(stage, drawn) {
+            PipelineCheck::NotRequested
+        } else if stage == HwStage::Ms && mesh_support == Some(false) {
+            PipelineCheck::UnsupportedMesh
+        } else {
+            check()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PipelineCheck {
+    DeferredAfterCrash(u128),
+    NotRequested,
+    UnsupportedMesh,
+    Reused,
+    Attempted(bool),
+}
+
+#[derive(Clone, Copy)]
+struct AdapterIdentity {
+    vendor: u32,
+    device: u32,
+    sub_vendor: u32,
+    subsystem: u32,
+    revision: u32,
+    pci: [u32; 3],
+    umd: u64,
+}
+
+// The journal already resolves the selected device's LUID. Query that exact
+// adapter, including on hybrid systems. The GPU evidence bridge only publishes
+// driver information for opt-in evidence sessions.
+fn adapter_identity(luid: u64) -> Option<AdapterIdentity> {
+    // d3dkmthk.h: D3DKMT_OPENADAPTERFROMLUID and D3DKMT_QUERYADAPTERINFO.
+    #[repr(C)]
+    struct Open {
+        low: u32,
+        high: i32,
+        handle: u32,
+    }
+    #[repr(C)]
+    struct Query {
+        handle: u32,
+        kind: i32,
+        data: *mut std::ffi::c_void,
+        size: u32,
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTOpenAdapterFromLuid(open: *mut Open) -> i32;
+        fn D3DKMTQueryAdapterInfo(query: *mut Query) -> i32;
+        fn D3DKMTCloseAdapter(handle: *const u32) -> i32;
+    }
+    let mut open = Open {
+        low: luid as u32,
+        high: (luid >> 32) as i32,
+        handle: 0,
+    };
+    // D3DKMT_QUERY_DEVICE_IDS: physical index 0 followed by six PCI ID fields.
+    let mut ids = [0u32; 7];
+    // D3DKMT_ADAPTERADDRESS: PCI bus, device and function.
+    let mut pci = [0u32; 3];
+    let mut version = 0u64;
+    // SAFETY: all buffers match the WDK structures and live through each
+    // synchronous query. Close the handle once, including on query failure.
+    unsafe {
+        if D3DKMTOpenAdapterFromLuid(&mut open) != 0 {
+            return None;
+        }
+        let status = D3DKMTQueryAdapterInfo(&mut Query {
+            handle: open.handle,
+            kind: 31, // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS
+            data: ids.as_mut_ptr().cast(),
+            size: size_of_val(&ids) as u32,
+        });
+        let address = D3DKMTQueryAdapterInfo(&mut Query {
+            handle: open.handle,
+            kind: 6, // KMTQAITYPE_ADAPTERADDRESS
+            data: pci.as_mut_ptr().cast(),
+            size: size_of_val(&pci) as u32,
+        });
+        let driver = D3DKMTQueryAdapterInfo(&mut Query {
+            handle: open.handle,
+            kind: 18, // KMTQAITYPE_UMD_DRIVER_VERSION
+            data: (&raw mut version).cast(),
+            size: size_of_val(&version) as u32,
+        });
+        D3DKMTCloseAdapter(&open.handle);
+        if status != 0 || address != 0 || driver != 0 || ids[1] == 0 || ids[2] == 0 || version == 0 {
+            return None;
+        }
+    }
+    Some(AdapterIdentity {
+        vendor: ids[1],
+        device: ids[2],
+        sub_vendor: ids[3],
+        subsystem: ids[4],
+        revision: ids[5],
+        pci,
+        umd: version,
+    })
+}
+
+// The LUID selects the device for this boot only. Persist PCI location to
+// distinguish identical cards. Bump the version for pipeline layout changes.
+fn warm_bucket(id: AdapterIdentity, console: &str, wave32: bool, stub_ps: &[u8]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"offline-pipelines-v1");
+    for part in [id.vendor, id.device, id.sub_vendor, id.subsystem, id.revision]
+        .into_iter()
+        .chain(id.pci)
+    {
+        hash.update(&part.to_le_bytes());
+    }
+    hash.update(&id.umd.to_le_bytes());
+    hash.update(blake3::hash(stub_ps).as_bytes());
+    hash.update(&[u8::from(wave32)]);
+    hash.update(console.as_bytes());
+    hash.finalize()
+}
+
+const WARM_PREFIX: &str = "warmed-pipelines-v1-";
+const SAMPLE_SIZE: usize = 8;
+const COLD_MEDIAN: Duration = Duration::from_millis(15);
+
+fn driver_cache_warm(mut times: [Duration; SAMPLE_SIZE]) -> bool {
+    times.sort_unstable();
+    let mid = SAMPLE_SIZE / 2;
+    times[mid - 1].saturating_add(times[mid]) <= COLD_MEDIAN * 2
+}
+
+enum DriverCache {
+    Sampling { started: Vec<[u8; 32]>, finished: Vec<Duration> },
+    Warm,
+    Cold,
+}
+
+impl DriverCache {
+    fn complete(&mut self, result: PipelineCheck, elapsed: Duration) {
+        let Self::Sampling { finished, .. } = self else { return };
+        if result != PipelineCheck::Attempted(true) {
+            *self = Self::Cold;
+            return;
+        }
+        finished.push(elapsed);
+        if let Ok(times) = finished.as_slice().try_into() {
+            *self = if driver_cache_warm(times) { Self::Warm } else { Self::Cold };
+        }
+    }
+}
+
+struct WarmedPipelines {
+    path: PathBuf,
+    bucket: blake3::Hash,
+    prior: super::Fingerprints,
+    driver: Mutex<DriverCache>,
+    observed: Mutex<super::Fingerprints>,
+}
+
+impl WarmedPipelines {
+    fn open(dir: &Path, bucket: blake3::Hash, force: Option<&str>, evidence: bool) -> Self {
+        let path = dir.join(format!("{WARM_PREFIX}{}.bin", bucket.to_hex()));
+        let prior = if evidence || force == Some("1") {
+            super::Fingerprints::new()
+        } else {
+            super::load_fingerprints(&path, bucket)
+        };
+        Self {
+            path,
+            bucket,
+            prior,
+            driver: Mutex::new(DriverCache::Sampling { started: Vec::new(), finished: Vec::new() }),
+            observed: Mutex::default(),
+        }
+    }
+
+    // Always let recovery veto the exact container/stage/output before reuse.
+    fn journaled_check(
+        cache: Option<&Self>,
+        journal: &super::journal::Journal,
+        hash: blake3::Hash,
+        stage: HwStage,
+        dxil: &[u8],
+        validate: impl FnOnce() -> (PipelineCheck, Duration),
+    ) -> PipelineCheck {
+        journal.validate(hash, stage, dxil, || Self::check(cache, stage, dxil, validate))
+    }
+
+    fn check(
+        cache: Option<&Self>,
+        stage: HwStage,
+        dxil: &[u8],
+        validate: impl FnOnce() -> (PipelineCheck, Duration),
+    ) -> PipelineCheck {
+        let Some(cache) = cache else { return validate().0 };
+        let mut hash = blake3::Hasher::new();
+        hash.update(match stage {
+            HwStage::Ls => b"ls",
+            HwStage::Hs => b"hs",
+            HwStage::Es => b"es",
+            HwStage::Gs => b"gs",
+            HwStage::Vs => b"vs",
+            HwStage::Ps => b"ps",
+            HwStage::Ms => b"ms",
+            HwStage::Cs => b"cs",
+        });
+        let key = *hash.update(dxil).finalize().as_bytes();
+        // Reserve the first distinct hits before entering the driver. Other
+        // workers keep checking until ALL probes finish, without holding a
+        // lock across driver calls or biasing the sample toward fast returns.
+        let probe = cache.prior.contains(&key) && match &mut *lock(&cache.driver) {
+            DriverCache::Warm => {
+                lock(&cache.observed).insert(key);
+                return PipelineCheck::Reused;
+            }
+            DriverCache::Sampling { started, .. }
+                if started.len() < SAMPLE_SIZE && !started.contains(&key) =>
+            {
+                started.push(key);
+                true
+            }
+            _ => false,
+        };
+        let (result, elapsed) = validate();
+        if probe {
+            lock(&cache.driver).complete(result, elapsed);
+        }
+        if result == PipelineCheck::Attempted(true) {
+            lock(&cache.observed).insert(key);
+        }
+        result
+    }
+
+    fn save(self) {
+        if let Err(error) = super::save_fingerprints(&self.path, self.bucket, &lock(&self.observed)) {
+            tracing::warn!(%error, "could not save offline pipeline fingerprints");
+            return;
+        }
+        // The offline journal still holds exclusive ownership. Retire older
+        // buckets and abandoned atomic writes only after publishing this one.
+        let Some(dir) = self.path.parent() else { return };
+        let Some(current) = self.path.file_name().and_then(|n| n.to_str()) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        // Keep the newest other bucket for machines that switch GPUs.
+        let mut previous = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(WARM_PREFIX)
+                && (name.ends_with(".bin") || name.ends_with(".tmp"))
+                && !current.eq_ignore_ascii_case(name)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                if name.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(entry.path());
+                } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                    previous.push((modified, entry.path()));
+                }
+            }
+        }
+        previous.sort_unstable();
+        previous.pop();
+        for (_, path) in previous {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 const MAX_BYTES: usize = 256 << 20;
+const LIMIT_INTERVAL: Duration = Duration::from_millis(250);
+const SCAN_REPORT_INTERVAL: Duration = Duration::from_secs(2);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+
+fn byte_budget(slots: usize) -> usize {
+    // Keep the queue small when pressure has throttled workers.
+    if slots <= 2 {
+        MAX_BYTES / 8
+    } else {
+        MAX_BYTES
+    }
+}
 
 #[derive(Default)]
 struct State {
-    waiting: VecDeque<(Vec<u8>, bool)>,
+    waiting: VecDeque<(Vec<u8>, blake3::Hash)>,
     // Includes containers being processed. Admit a single oversized item alone.
     bytes: usize,
     active: usize,
+    limit: Option<(MemoryLimit, usize)>,
     closed: bool,
+    aborted: bool,
 }
 
 #[derive(Default)]
@@ -49,45 +344,169 @@ struct Queue {
     state: Mutex<State>,
     ready: Condvar,
     space: Condvar,
+    limit_changed: Condvar,
 }
 
 impl Queue {
-    fn push(&self, bytes: Vec<u8>, drawn: bool, limit: usize) -> Result<()> {
-        let q = lock(&self.state);
-        let mut q = self
-            .space
-            .wait_while(q, |q| {
-                !q.closed && q.bytes != 0 && bytes.capacity() > limit.saturating_sub(q.bytes)
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(!q.closed, "shader worker exited during discovery");
-        q.bytes += bytes.capacity();
-        q.waiting.push_back((bytes, drawn));
+    fn push(
+        &self,
+        bytes: Vec<u8>,
+        hash: blake3::Hash,
+        limit: impl FnMut() -> usize,
+        on_wait: impl FnMut(),
+    ) -> Result<()> {
+        self.push_with(bytes, hash, limit, LIMIT_INTERVAL, on_wait)
+    }
+
+    fn push_with(
+        &self,
+        bytes: Vec<u8>,
+        hash: blake3::Hash,
+        mut limit: impl FnMut() -> usize,
+        interval: Duration,
+        mut on_wait: impl FnMut(),
+    ) -> Result<()> {
+        let size = bytes.capacity();
+        let interval = interval.max(Duration::from_millis(1));
+        let mut q = lock(&self.state);
+        let mut next_wait = None;
+        loop {
+            if q.closed {
+                anyhow::bail!("shader worker exited during discovery");
+            }
+            if q.bytes == 0 || size == 0 || size <= limit().saturating_sub(q.bytes) {
+                break;
+            }
+            let now = Instant::now();
+            let deadline = *next_wait.get_or_insert_with(|| now + interval);
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                drop(q);
+                on_wait();
+                next_wait = Some(Instant::now() + interval);
+                q = lock(&self.state);
+                continue;
+            }
+            q = self
+                .space
+                .wait_timeout(q, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        q.bytes += size;
+        q.waiting.push_back((bytes, hash));
         self.ready.notify_one();
         Ok(())
     }
 
-    fn take(&self, slots: &impl Fn() -> usize) -> Option<(Vec<u8>, bool)> {
-        let q = lock(&self.state);
-        let mut q = self
-            .ready
-            .wait_while(q, |q| {
-                if q.waiting.is_empty() {
-                    !q.closed
-                } else {
-                    q.active >= slots().max(1)
+    fn take(&self, budget: &impl Fn() -> (usize, Option<MemoryLimit>)) -> Option<(Vec<u8>, blake3::Hash)> {
+        let mut q = lock(&self.state);
+        loop {
+            if q.waiting.is_empty() {
+                if q.closed {
+                    return None;
                 }
-            })
-            .unwrap_or_else(|e| e.into_inner());
+                q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let (slots, reason) = budget();
+            let limit = reason.map(|why| (why, slots));
+            if q.limit != limit {
+                q.limit = limit;
+                self.limit_changed.notify_one();
+            }
+            if q.active < slots.max(1) {
+                break;
+            }
+            // Adapted from hodenbaer #1201. Discovery can be blocked on
+            // bytes while active workers are in the driver. Memory can
+            // recover without a queue event, even after discovery ends.
+            q = self
+                .ready
+                .wait_timeout(q, LIMIT_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
         let bytes = q.waiting.pop_front()?;
         q.active += 1;
         Some(bytes)
+    }
+
+    // A stalled driver can keep every active worker from reporting progress.
+    // Share the limit listener, but keep a separate deadline so limit changes
+    // cannot starve slow batches. Never call a callback under the queue lock.
+    fn report_status(
+        &self,
+        interval: Duration,
+        mut report: impl FnMut(String),
+        mut progress: impl FnMut(),
+        mut recover_ram: impl FnMut(),
+    ) {
+        let mut reported = None;
+        let mut next_limit = Instant::now();
+        let mut next_progress = next_limit + interval;
+        let mut scan_finished = false;
+        let mut q = lock(&self.state);
+        loop {
+            let now = Instant::now();
+            let drained = q.closed && q.waiting.is_empty();
+            if q.limit != reported && (drained || now >= next_limit) {
+                let limit = q.limit;
+                drop(q);
+                reported = limit;
+                report(match limit {
+                    Some((MemoryLimit::Commit, n)) => format!("COMPILE_LIMIT commit {n}"),
+                    Some((MemoryLimit::Ram, n)) => format!("COMPILE_LIMIT ram {n}"),
+                    None => "COMPILE_LIMIT none 0".into(),
+                });
+                next_limit = Instant::now() + LIMIT_INTERVAL;
+                q = lock(&self.state);
+                continue;
+            }
+            // Admission ends before the last driver calls return. A panicking
+            // worker can skip finish(), leaving an outstanding active count.
+            if q.aborted || (drained && q.active == 0) {
+                return;
+            }
+            // The scanner and the compiler run together. Check at EOF and
+            // on the existing timer, including while discovery is blocked
+            // on queue space. Never trim under the admission lock.
+            let tick = now >= next_progress;
+            if tick || (q.closed && !scan_finished) {
+                scan_finished = q.closed;
+                let ram_limited = !drained && matches!(q.limit, Some((MemoryLimit::Ram, _)));
+                drop(q);
+                if ram_limited {
+                    recover_ram();
+                }
+                if tick {
+                    if scan_finished {
+                        progress();
+                    }
+                    next_progress = Instant::now() + interval;
+                }
+                q = lock(&self.state);
+                continue;
+            }
+            let deadline = if q.limit == reported {
+                next_progress
+            } else {
+                next_progress.min(next_limit)
+            };
+            q = self.limit_changed
+                .wait_timeout(q, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     fn finish(&self, size: usize) {
         let mut q = lock(&self.state);
         q.bytes -= size;
         q.active -= 1;
+        if q.closed && q.active == 0 && q.waiting.is_empty() {
+            self.limit_changed.notify_one();
+        }
         self.space.notify_one();
         // Another worker may have been held back by a low commit limit.
         self.ready.notify_one();
@@ -103,10 +522,12 @@ impl Drop for Close<'_> {
         let mut q = lock(&self.0.state);
         q.closed = true;
         if std::thread::panicking() {
+            q.aborted = true;
             q.waiting.clear();
         }
         self.0.ready.notify_all();
         self.0.space.notify_all();
+        self.0.limit_changed.notify_one();
     }
 }
 
@@ -114,31 +535,82 @@ impl Drop for Close<'_> {
 struct Stats {
     done: usize,
     skipped: usize,
+    skipped_reasons: super::Skipped,
     pipelines: usize,
+    reused_pipelines: usize,
     failed_pipelines: usize,
+    deferred_after_crash: usize,
+    unsupported_mesh: usize,
     shader_time: Duration,
     pipeline_time: Duration,
     total: Option<usize>,
+    last_reported: Option<usize>,
 }
 
 impl Stats {
     // Fast mode, policy exclusions and failed translations never attempt a
     // pipeline. A driver rejection does not undo a successful translation.
-    fn record_pipeline(&mut self, made: Option<bool>) {
-        match made {
-            Some(true) => self.pipelines += 1,
-            Some(false) => self.failed_pipelines += 1,
-            None => {}
+    fn record(&mut self, failure: Option<(&str, blake3::Hash)>, check: PipelineCheck) {
+        self.done += 1;
+        if let Some((error, hash)) = failure {
+            self.skipped += 1;
+            self.skipped_reasons.add(error, hash);
+        }
+        match check {
+            PipelineCheck::DeferredAfterCrash(_) => self.deferred_after_crash += 1,
+            PipelineCheck::Reused => {
+                self.pipelines += 1;
+                self.reused_pipelines += 1;
+            }
+            PipelineCheck::Attempted(true) => self.pipelines += 1,
+            PipelineCheck::Attempted(false) => self.failed_pipelines += 1,
+            PipelineCheck::UnsupportedMesh => self.unsupported_mesh += 1,
+            PipelineCheck::NotRequested => {}
+        }
+    }
+
+    fn report_completion(&mut self, emit: impl FnOnce(String)) {
+        if self.done.is_multiple_of(64) || self.total == Some(self.done) {
+            self.report(emit);
         }
     }
 
     // The total is exact only at EOF. Serialize progress with completions so
     // delayed workers cannot move the launcher's counter backwards.
-    fn report(&self) {
-        if let Some(total) = self.total {
-            println!("PROGRESS {}/{total}", self.done);
-            let _ = std::io::stdout().flush();
+    fn report(&mut self, emit: impl FnOnce(String)) {
+        if let Some(total) = self.total
+            && self.last_reported != Some(self.done)
+        {
+            emit(format!("PROGRESS {}/{total}", self.done));
+            self.last_reported = Some(self.done);
         }
+    }
+}
+
+fn print_status(line: String) {
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+}
+
+struct ScanReporter<F> {
+    last: Option<(usize, usize, usize)>,
+    emit: F,
+}
+
+impl<F: FnMut(String)> ScanReporter<F> {
+    fn new(emit: F) -> Self {
+        Self { last: None, emit }
+    }
+
+    fn report(&mut self, files: usize, unique: usize, processed: usize) {
+        let counts = (files, unique, processed);
+        if self.last == Some(counts) {
+            return;
+        }
+        self.last = Some(counts);
+        (self.emit)(format!(
+            "containers   scanning for shaders (files scanned: {files}, unique shaders: {unique}, processed: {processed})"
+        ));
     }
 }
 
@@ -156,16 +628,28 @@ fn check_read(path: &std::path::Path, result: std::io::Result<()>) -> Result<()>
 
 fn scan(
     paths: &[PathBuf],
-    mut submit: impl FnMut(Vec<u8>, blake3::Hash) -> Result<()>,
+    cache: Option<&Path>,
+    submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
+    report: impl FnMut(usize, usize),
+) -> Result<(usize, Duration)> {
+    scan_with_interval(paths, cache, SCAN_REPORT_INTERVAL, submit, report)
+}
+
+fn scan_with_interval(
+    paths: &[PathBuf],
+    cache: Option<&Path>,
+    report_interval: Duration,
+    mut submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
     mut report: impl FnMut(usize, usize),
 ) -> Result<(usize, Duration)> {
     let mut hashing = Duration::ZERO;
     let mut seen = HashSet::new();
     let mut last = Instant::now();
-    for (i, entry) in super::input_files(paths).enumerate() {
+    for (i, entry) in super::input_files(paths, cache).enumerate() {
+        let files = i + 1;
         let mut tick = |unique| {
-            if last.elapsed() >= Duration::from_secs(2) {
-                report(i + 1, unique);
+            if last.elapsed() >= report_interval {
+                report(files, unique);
                 last = Instant::now();
             }
         };
@@ -177,11 +661,16 @@ fn scan(
             let hash = blake3::hash(&bytes);
             let fresh = seen.insert(hash);
             hashing += before.elapsed();
+            let unique = seen.len();
             if fresh {
-                submitted = submit(bytes.into_owned(), hash);
+                let mut on_wait = || tick(unique);
+                submitted = submit(bytes.into_owned(), hash, &mut on_wait);
+                if submitted.is_err() {
+                    return false;
+                }
             }
-            tick(seen.len());
-            submitted.is_ok()
+            tick(unique);
+            true
         });
         submitted?;
         check_read(entry.path(), read)?;
@@ -190,18 +679,83 @@ fn scan(
     Ok((seen.len(), hashing))
 }
 
+/// Resolve the same profile as run.rs without mounting the title, creating
+/// storage or touching saves. Standalone archive scans use the configured title.
+fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
+    let dir = match paths {
+        [path] if path.is_dir() => Some(path),
+        _ => cfg.game_dir.as_ref(),
+    };
+    let manifest = dir
+        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+        .unwrap_or_default();
+    let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
+    title.storage = cfg.data_dir.join(format!("{:08X}/storage", title.id));
+    title.settings_file()
+}
+
+fn preparation_device<H>(
+    mode: PrepareMode,
+    prepare_cache: impl FnOnce() -> Result<(), &'static str>,
+    make_device: impl FnOnce() -> Result<H, String>,
+) -> Result<Option<H>> {
+    let pipelines = mode != PrepareMode::Fast;
+    if !pipelines {
+        // Only pipeline validation supports WARP. Never warm Fast's cache
+        // with fallback settings after an unsuccessful hardware probe.
+        prepare_cache().map_err(anyhow::Error::msg)?;
+    }
+    open_host(pipelines, make_device)
+}
+
 pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usize>) -> Result<()> {
+    let failures_before = larp_gpu::shader_cache::store_failures();
     let pipelines = mode != PrepareMode::Fast;
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
+    let settings = settings_path(&cfg, &paths);
+    let evidence = if mode == PrepareMode::Full {
+        crate::evidence::begin(&settings, true)?
+    } else {
+        None
+    };
+    larp_hle::settings::prepare_screen_effects(&settings);
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    if !pipelines {
-        d3d12x::prepare_host_for_cache();
+    let crash_log = cache_dir.join("prep-crashes.log");
+    if pipelines {
+        larp_loader::log_crashes_to(crash_log.clone());
     }
-    let device =
-        open_host(pipelines, larp_gpu::shader_cache::pipeline_host)?.map(|h| (h, host::stub_ps()));
+    let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?
+        .map(|h| (h, host::stub_ps()));
+    let adapter = device.as_ref().map(|(host, _)| {
+        // SAFETY: the selected validation host owns this device, including WARP.
+        let luid = unsafe { host.device.GetAdapterLuid() };
+        (luid.HighPart as u64) << 32 | u64::from(luid.LowPart)
+    });
+    let journal = adapter
+        .map(|luid| super::journal::Journal::offline(&cache_dir, crate::BUILD_ID, luid, &crash_log))
+        .transpose()?;
+    let warmed = adapter.zip(device.as_ref()).and_then(|(luid, (_, stub_ps))| {
+        let identity = adapter_identity(luid)?;
+        let bucket = warm_bucket(
+            identity,
+            larp_gpu::console::current().name(),
+            emit::host_uses_wave32(),
+            &stub_ps.dxil,
+        );
+        let force = std::env::var("LARP_PREPARE_FORCE_PIPELINES").ok();
+        let proof = evidence.is_some() || std::env::var_os("LARP_EVIDENCE_TELEMETRY").is_some();
+        Some(WarmedPipelines::open(&cache_dir, bucket, force.as_deref(), proof))
+    });
+    let mesh_support = device
+        .as_ref()
+        .and_then(|(h, _)| larp_gpu::mesh_shader_support(&h.device));
+    #[cfg(feature = "diagnostics")]
+    if pipelines {
+        tracing::debug!(?mesh_support, "shader preparation: selected device validation capability");
+    }
 
     println!("cache_dir    {}", cache_dir.display());
     println!(
@@ -218,9 +772,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // an excessive --jobs value by the number of containers in advance.
     let amd = emit::host_is_amd();
     let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
-    let slots = || larp_gpu::pipeline::compile_slots(threads);
+    let slots = || larp_gpu::pipeline::compile_budget(threads);
     let queue = Queue::default();
     let stats = Mutex::new(Stats::default());
+    // A failed stub pair does not identify a failing gameplay pipeline.
+    // Keep a small sample of actual check errors, even on software devices
+    // that bypass the native compiler guard.
+    #[cfg(feature = "diagnostics")]
+    let rejection_samples = std::sync::atomic::AtomicUsize::new(0);
     let start = Instant::now();
     let drawn = if mode == PrepareMode::Balanced {
         larp_gpu::pipeline::drawn_shaders_to_prepare()
@@ -231,78 +790,131 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let mut blocked = Duration::ZERO;
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
         let _producer = Close(&queue);
+        std::thread::Builder::new().name("larp-prepare-limits".into()).spawn_scoped(scope, || {
+            #[cfg(windows)]
+            let mut recovery = working_set::Recovery::default();
+            queue.report_status(
+                PROGRESS_INTERVAL,
+                print_status,
+                || lock(&stats).report(print_status),
+                || {
+                    // The last admission sample may be stale after a long driver call.
+                    #[cfg(windows)]
+                    if pipelines && recovery.try_trim(|| slots().1) {
+                        queue.ready.notify_all();
+                    }
+                },
+            );
+        })?;
         super::spawn_workers(scope, threads, || {
             let _worker = Close(&queue);
             let mut stubs = VertexStubs::default();
-            while let Some((bytes, used)) = queue.take(&slots) {
+            while let Some((bytes, hash)) = queue.take(&slots) {
                 let size = bytes.capacity();
                 let before = Instant::now();
-                let shader = d3d12x::warm_container(&bytes);
+                let mut shader = d3d12x::warm_container(&bytes);
                 let shader_time = before.elapsed();
                 let mut pipeline_time = Duration::ZERO;
-                let mut made = None;
-                if let (Ok(shader), Some(device)) = (&shader, &device)
-                    && mode.wants_pipeline(shader.stage, used)
-                    && (!amd
-                        || !larp_gpu::pipeline::left_out_on_amd(
-                            &blake3::hash(&bytes).to_hex()[..16],
-                        ))
-                {
+                let mut check = PipelineCheck::NotRequested;
+                if let (Some(device), Some(journal)) = (&device, &journal) {
                     let before = Instant::now();
-                    made = Some(check_pipeline(device, shader, &mut stubs).is_ok());
+                    let hex = hash.to_hex();
+                    let name = &hex[..16];
+                    let used = !drawn.is_empty() && drawn.contains(name);
+                    // An untranslated program can still have a replacement with
+                    // its own interface. Only then do we learn its stage here.
+                    if (!amd || !larp_gpu::pipeline::left_out_on_amd(name))
+                        && shader.as_ref().map_or(true, |s| mode.wants_pipeline(s.stage, used))
+                    {
+                        shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
+                        if let Ok(s) = &shader {
+                            check = mode.check_resolved(s.stage, used, mesh_support, || {
+                                let validate = || {
+                                    let start = Instant::now();
+                                    let result = check_pipeline(device, name, s, &mut stubs);
+                                    let elapsed = start.elapsed();
+                                    #[cfg(feature = "diagnostics")]
+                                    if let Err(error) = &result
+                                        && rejection_samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+                                    {
+                                        tracing::debug!(container = name, stage = ?s.stage, %error, "shader preparation: pipeline check failed");
+                                    }
+                                    (PipelineCheck::Attempted(result.is_ok()), elapsed)
+                                };
+                                WarmedPipelines::journaled_check(
+                                    warmed.as_ref(), journal, hash, s.stage, &s.dxil, validate,
+                                )
+                            });
+                        }
+                    }
                     pipeline_time = before.elapsed();
                 }
                 drop(bytes);
                 queue.finish(size);
                 let mut s = lock(&stats);
-                s.done += 1;
-                s.skipped += usize::from(shader.is_err());
-                s.record_pipeline(made);
+                s.record(shader.as_ref().err().map(|why| (why.as_str(), hash)), check);
                 s.shader_time += shader_time;
                 s.pipeline_time += pipeline_time;
-                if s.done.is_multiple_of(64) || s.total == Some(s.done) {
-                    s.report();
+                s.report_completion(print_status);
+                drop(s);
+                if let (Some(journal), PipelineCheck::DeferredAfterCrash(id)) = (&journal, check) {
+                    journal.consume(id);
                 }
             }
         })?;
+        let mut reporter = ScanReporter::new(print_status);
         let counts = scan(
             &paths,
-            |bytes, hash| {
-                let used = !drawn.is_empty() && drawn.contains(&hash.to_hex()[..16]);
+            Some(&cfg.cache_dir),
+            |bytes, hash, on_wait| {
                 let before = Instant::now();
-                // Keep the queue small when pressure has throttled workers.
-                let budget = if slots() <= 2 {
-                    MAX_BYTES / 8
-                } else {
-                    MAX_BYTES
-                };
-                queue.push(bytes, used, budget)?;
+                queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
                 blocked += before.elapsed();
                 Ok(())
             },
-            |files, unique| {
-                println!(
-                    "containers   scanning for shaders (files scanned: {files}, unique shaders: {unique}, processed: {})",
-                    lock(&stats).done
-                );
-                let _ = std::io::stdout().flush();
-            },
+            |files, unique| reporter.report(files, unique, lock(&stats).done),
         )?;
         let mut s = lock(&stats);
         s.total = Some(counts.0);
-        s.report();
+        s.report(print_status);
         Ok((counts, start.elapsed().saturating_sub(blocked + history)))
     })?;
 
+    let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
+    let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {
+        canaries?;
         println!("prepared     0/0 shaders (no shader containers found)");
+        if let Some(launch) = evidence {
+            check_cache_writes(failures)?;
+            launch.finish_full(0, 0, failures)?;
+        }
         return Ok(());
     }
     let s = stats.into_inner().unwrap();
+    if s.deferred_after_crash != 0 {
+        eprintln!(
+            "Shader preparation: {} pipeline checks deferred after an interrupted run. These may compile during play.",
+            s.deferred_after_crash,
+        );
+    }
+    if s.unsupported_mesh != 0 {
+        eprintln!(
+            "Shader preparation: {} mesh pipeline checks unsupported on this device.",
+            s.unsupported_mesh,
+        );
+    }
     if s.failed_pipelines != 0 {
         eprintln!(
             "Shader preparation: {} pipeline checks failed. These pipelines may need to compile during play.",
             s.failed_pipelines,
+        );
+    }
+    if pipelines {
+        println!(
+            "pipelines    {} reused, {} created",
+            s.reused_pipelines,
+            s.pipelines - s.reused_pipelines,
         );
     }
     let (hits, misses) = d3d12x::shader_cache_stats();
@@ -322,21 +934,639 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         s.pipelines,
         s.skipped,
     );
+    for line in s.skipped_reasons.lines() {
+        println!("{line}");
+    }
+    // A usable shader in this process is not a warm entry for the next
+    // launch. Finish all work and preserve the summary before failing.
+    let cache_result = check_cache_writes(failures);
+    if let Some(journal) = &journal {
+        journal.finish()?;
+    }
+    canaries?;
+    cache_result?;
+    if let Some(launch) = evidence {
+        launch.finish_full(s.pipelines, s.done - s.skipped, failures)?;
+    }
+    if let Some(warmed) = warmed {
+        warmed.save();
+    }
+    Ok(())
+}
+
+fn drain_canaries(finish: impl FnOnce() -> Result<usize, String>) -> Result<()> {
+    let completed = finish().map_err(anyhow::Error::msg)?;
+    println!("canaries     {completed} checked");
+    Ok(())
+}
+
+fn check_cache_writes(failures: u64) -> Result<()> {
+    if failures != 0 {
+        eprintln!("Shader preparation: {failures} shader cache errors.");
+        anyhow::bail!(
+            "Shader preparation incomplete. Check free space and write access in the cache folder, then retry."
+        );
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GPU: AdapterIdentity = AdapterIdentity {
+        vendor: 1,
+        device: 2,
+        sub_vendor: 3,
+        subsystem: 4,
+        revision: 5,
+        pci: [6, 7, 8],
+        umd: 9,
+    };
+
+    fn warm_fixture() -> (PathBuf, blake3::Hash) {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("offline-warm-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        (dir, warm_bucket(GPU, "X", true, b"stub"))
+    }
+
+    fn attempt(cache: &WarmedPipelines, id: u8, success: bool, millis: u64) -> PipelineCheck {
+        WarmedPipelines::check(Some(cache), HwStage::Cs, &[id], || {
+            (PipelineCheck::Attempted(success), Duration::from_millis(millis))
+        })
+    }
+
+    fn seeded(dir: &Path, bucket: blake3::Hash) -> WarmedPipelines {
+        let cold = WarmedPipelines::open(dir, bucket, None, false);
+        for id in 0..12 {
+            assert_eq!(attempt(&cold, id, true, 1), PipelineCheck::Attempted(true));
+        }
+        cold.save();
+        WarmedPipelines::open(dir, bucket, Some("0"), false)
+    }
+
+    #[test]
+    fn bucket_survives_reboot_but_tracks_pci_driver_settings_and_stub() {
+        // The boot-specific handle is only used to look up the stable identity.
+        let resolve = |_luid: u64| GPU;
+        let key = |gpu| warm_bucket(gpu, "X", true, b"stub");
+        let bucket = key(resolve(1));
+        assert_eq!(bucket, key(resolve(99)));
+        for other in [
+            AdapterIdentity { vendor: 0, ..GPU },
+            AdapterIdentity { device: 0, ..GPU },
+            AdapterIdentity { sub_vendor: 0, ..GPU },
+            AdapterIdentity { subsystem: 0, ..GPU },
+            AdapterIdentity { revision: 0, ..GPU },
+            AdapterIdentity { pci: [0, 7, 8], ..GPU },
+            AdapterIdentity { pci: [6, 0, 8], ..GPU },
+            AdapterIdentity { pci: [6, 7, 0], ..GPU },
+            AdapterIdentity { umd: 0, ..GPU },
+        ] {
+            assert_ne!(bucket, key(other));
+        }
+        assert_ne!(bucket, warm_bucket(GPU, "S", true, b"stub"));
+        assert_ne!(bucket, warm_bucket(GPU, "X", false, b"stub"));
+        assert_ne!(bucket, warm_bucket(GPU, "X", true, b"stuB"));
+    }
+
+    #[test]
+    fn warm_pipeline_reuse_requires_distinct_probes_and_exact_resolved_output() {
+        use PipelineCheck::{Attempted, Reused};
+        let (dir, bucket) = warm_fixture();
+        let warm = seeded(&dir, bucket);
+        for id in [0, 0, 1, 2, 3, 4, 5, 6, 7] {
+            assert_eq!(attempt(&warm, id, true, 1), Attempted(true));
+        }
+        let mut stats = Stats::default();
+        for mode in [PrepareMode::Full, PrepareMode::Balanced] {
+            let hit = mode.check_resolved(HwStage::Cs, false, None, || {
+                WarmedPipelines::check(Some(&warm), HwStage::Cs, &[8], || panic!("driver called"))
+            });
+            assert_eq!(hit, Reused);
+            stats.record(None, hit);
+        }
+        assert_eq!((stats.pipelines, stats.reused_pipelines, stats.skipped), (2, 2, 0));
+        assert_eq!(attempt(&warm, 12, true, 1), Attempted(true));
+        let stage = WarmedPipelines::check(Some(&warm), HwStage::Ps, &[8], || {
+            (Attempted(true), Duration::ZERO)
+        });
+        assert_eq!(stage, Attempted(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn slow_median_or_failed_canary_disables_all_remaining_skips() {
+        use PipelineCheck::Attempted;
+        assert!(driver_cache_warm([Duration::from_millis(15); SAMPLE_SIZE]));
+        assert!(!driver_cache_warm([Duration::from_millis(16); SAMPLE_SIZE]));
+        let mut outliers = [Duration::from_millis(1); SAMPLE_SIZE];
+        outliers[0] = Duration::from_secs(1);
+        assert!(driver_cache_warm(outliers));
+        for failure in [false, true] {
+            let (dir, bucket) = warm_fixture();
+            let cache = seeded(&dir, bucket);
+            for id in 0..12 {
+                let ok = !failure || id != 3;
+                let ms = if !failure && id < 5 { 100 } else { 1 };
+                assert_eq!(attempt(&cache, id, ok, ms), Attempted(ok));
+            }
+            assert!(matches!(*lock(&cache.driver), DriverCache::Cold));
+            cache.save();
+            let saved = WarmedPipelines::open(&dir, bucket, None, false);
+            assert_eq!(saved.prior.len(), if failure { 11 } else { 12 });
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn outstanding_probe_blocks_reuse_even_if_later_checks_finish_first() {
+        use PipelineCheck::Attempted;
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        let first = WarmedPipelines::check(Some(&cache), HwStage::Cs, &[0], || {
+            for id in 1..11 {
+                assert_eq!(attempt(&cache, id, true, 1), Attempted(true));
+            }
+            (Attempted(false), Duration::ZERO)
+        });
+        assert_eq!(first, Attempted(false));
+        assert_eq!(attempt(&cache, 11, true, 1), Attempted(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn evidence_and_force_recheck_every_hit() {
+        let (dir, bucket) = warm_fixture();
+        let _ = seeded(&dir, bucket);
+        for (force, evidence) in [(Some("1"), false), (None, true)] {
+            let cache = WarmedPipelines::open(&dir, bucket, force, evidence);
+            for id in 0..12 {
+                assert_eq!(attempt(&cache, id, true, 1), PipelineCheck::Attempted(true));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_pipeline_takes_priority_over_a_verified_hit() {
+        use super::super::journal::Journal;
+        const CHILD: &str = "LARP_TEST_WARM_INTERRUPTED";
+        let hash = blake3::hash(b"container");
+        let open = |dir: &Path| Journal::offline(dir, "build", 42, &dir.join("log")).unwrap();
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let journal = open(Path::new(&dir));
+            journal.validate(hash, HwStage::Cs, &[8], || std::process::exit(37));
+            panic!("fake driver was not entered");
+        }
+
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "translate::prepare::tests::interrupted_pipeline_takes_priority_over_a_verified_hit"])
+            .env(CHILD, &dir)
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(37), "{child:?}");
+        for id in 0..8 {
+            assert_eq!(attempt(&cache, id, true, 1), PipelineCheck::Attempted(true));
+        }
+        let journal = open(&dir);
+        let result = WarmedPipelines::journaled_check(
+            Some(&cache), &journal, hash, HwStage::Cs, &[8], || panic!("driver called"),
+        );
+        let PipelineCheck::DeferredAfterCrash(id) = result else { panic!("{result:?}") };
+        journal.consume(id);
+        journal.finish().unwrap();
+        drop(journal);
+        cache.save();
+        assert_eq!(WarmedPipelines::open(&dir, bucket, None, false).prior.len(), 8);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_retains_only_observed_hits_and_successes_and_prunes_old_files() {
+        use PipelineCheck::{Attempted, Reused};
+        let (dir, bucket) = warm_fixture();
+        let cache = seeded(&dir, bucket);
+        let old = dir.join(format!("{WARM_PREFIX}{}.bin", blake3::hash(b"old").to_hex()));
+        let other = seeded(&dir, blake3::hash(b"other GPU")).path;
+        let tmp = old.with_extension("123-456.tmp");
+        let unrelated = dir.join("other.tmp");
+        let newer = dir.join("warmed-pipelines-v2-other.bin");
+        for file in [&old, &tmp, &unrelated, &newer] {
+            std::fs::write(file, b"old").unwrap();
+        }
+        std::fs::File::options().write(true).open(&old).unwrap()
+            .set_modified(std::time::UNIX_EPOCH).unwrap();
+        for id in 0..8 {
+            assert_eq!(attempt(&cache, id, true, 1), Attempted(true));
+        }
+        assert_eq!(attempt(&cache, 8, true, 1), Reused);
+        assert_eq!(attempt(&cache, 12, false, 1), Attempted(false));
+        assert_eq!(attempt(&cache, 13, true, 1), Attempted(true));
+        cache.save();
+        assert!(!old.exists() && !tmp.exists());
+        assert!(other.exists() && unrelated.exists() && newer.exists());
+        let next = WarmedPipelines::open(&dir, bucket, None, false);
+        assert_eq!(next.prior.len(), 10);
+        for id in 0..8 {
+            assert_eq!(attempt(&next, id, true, 1), Attempted(true));
+        }
+        for id in [8, 13] {
+            assert_eq!(attempt(&next, id, true, 1), Reused);
+        }
+        for id in [9, 10, 11, 12] {
+            assert_eq!(attempt(&next, id, true, 1), Attempted(true));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_warm_sets_are_cold_and_rebuilt_atomically() {
+        let (dir, bucket) = warm_fixture();
+        let path = seeded(&dir, bucket).path;
+        let mut bad = std::fs::read(&path).unwrap();
+        bad[32] ^= 1;
+        for bytes in [&bad[..], &bad[..64], &bad[..10], &[]] {
+            std::fs::write(&path, bytes).unwrap();
+            let cache = WarmedPipelines::open(&dir, bucket, None, false);
+            assert!(cache.prior.is_empty());
+            assert_eq!(attempt(&cache, 0, true, 1), PipelineCheck::Attempted(true));
+            cache.save();
+            assert_eq!(WarmedPipelines::open(&dir, bucket, None, false).prior.len(), 1);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn absent_adapter_or_unwritable_cache_never_blocks_checks() {
+        use PipelineCheck::Attempted;
+        let (dir, bucket) = warm_fixture();
+        let unavailable = dir.join("missing");
+        let cache = WarmedPipelines::open(&unavailable, bucket, None, false);
+        for storage in [None, Some(&cache)] {
+            let check = WarmedPipelines::check(storage, HwStage::Cs, b"dxil", || (Attempted(true), Duration::ZERO));
+            assert_eq!(check, Attempted(true));
+        }
+        cache.save();
+        assert!(!unavailable.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn finite_canary_drain_accepts_short_runs_and_propagates_failure() {
+        for n in [0, 1, 7, 8] {
+            drain_canaries(|| Ok(n)).unwrap();
+        }
+        assert!(drain_canaries(|| Err("incomplete".into())).is_err());
+    }
+
+    #[test]
+    fn fast_requires_hardware_settings_without_creating_a_pipeline_device() {
+        let unused = || -> Result<(), String> { panic!("Fast requested pipeline validation") };
+        let message = "VODKA could not initialize Direct3D 12 (0x80004005).";
+        let error = preparation_device(PrepareMode::Fast, || Err(message), unused).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(preparation_device(PrepareMode::Fast, || Ok(()), unused).unwrap(), None);
+        for mode in [PrepareMode::Balanced, PrepareMode::Full] {
+            let no_probe = || panic!("pipeline validation must select its own device");
+            assert_eq!(preparation_device(mode, no_probe, || Ok(42)).unwrap(), Some(42));
+            let error = preparation_device::<()>(mode, no_probe, || Err(message.into())).unwrap_err();
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn usable_translations_do_not_hide_cache_write_failures() {
+        check_cache_writes(0).unwrap();
+        for failures in [1, 12, u64::MAX] {
+            assert!(check_cache_writes(failures).unwrap_err().to_string().contains("write access"));
+        }
+    }
     use larp_shader::Container;
 
     #[test]
+    fn completion_reports_batches_and_non_batch_final_without_ticks() {
+        let mut lines = Vec::new();
+        let mut stats = Stats::default();
+        for _ in 0..64 {
+            stats.record(None, PipelineCheck::NotRequested);
+            stats.report_completion(|line| lines.push(line));
+        }
+        assert!(lines.is_empty());
+        stats.total = Some(129);
+        stats.report(|line| lines.push(line));
+        for _ in 64..129 {
+            stats.record(None, PipelineCheck::NotRequested);
+            stats.report_completion(|line| lines.push(line));
+        }
+        assert_eq!(lines, ["PROGRESS 64/129", "PROGRESS 128/129", "PROGRESS 129/129"]);
+    }
+
+    #[test]
+    fn eof_between_finish_and_record_still_reports_the_final_count() {
+        let queue = Queue::default();
+        let mut stats = Stats::default();
+        let mut lines = Vec::new();
+        let mut emit = |line| lines.push(line);
+        queue.push(vec![1], blake3::hash(&[1]), || 8, || {}).unwrap();
+        let (job, _) = queue.take(&|| (1, None)).unwrap();
+        queue.finish(job.capacity());
+
+        // The listener can exit before the last worker acquires the stats lock.
+        stats.total = Some(1);
+        stats.report(&mut emit);
+        drop(Close(&queue));
+        queue.report_status(PROGRESS_INTERVAL, |_| unreachable!(), || unreachable!(), || unreachable!());
+        stats.record(None, PipelineCheck::NotRequested);
+        stats.report_completion(emit);
+        assert_eq!(lines, ["PROGRESS 0/1", "PROGRESS 1/1"]);
+    }
+
+    #[test]
+    fn producer_error_drains_active_work_without_reporting_a_partial_total() {
+        use std::sync::mpsc::channel;
+
+        let queue = Queue::default();
+        let stats = Mutex::new(Stats::default());
+        let lines = Mutex::new(Vec::new());
+        let emit = |line| lock(&lines).push(line);
+        queue.push(vec![1], blake3::hash(&[1]), || 8, || {}).unwrap();
+        let (job, _) = queue.take(&|| (1, None)).unwrap();
+        let end_scan = || -> Result<()> {
+            let _producer = Close(&queue);
+            check_read("fixture.rpf".as_ref(), Err(std::io::ErrorKind::OutOfMemory.into()))?;
+            lock(&stats).total = Some(1);
+            Ok(())
+        };
+        assert!(end_scan().is_err());
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = channel();
+            let (q, s) = (&queue, &stats);
+            scope.spawn(move || {
+                q.report_status(Duration::from_millis(10), |_| unreachable!(), || {
+                    lock(s).report(emit);
+                    let _ = tx.send(());
+                }, || unreachable!());
+            });
+            let tick = rx.recv_timeout(Duration::from_secs(3));
+            queue.finish(job.capacity());
+            let mut s = lock(&stats);
+            s.record(None, PipelineCheck::NotRequested);
+            s.report_completion(emit);
+            tick.unwrap();
+        });
+        assert!(lock(&lines).is_empty());
+    }
+
+    #[test]
+    fn slow_tail_reports_between_batches_without_repeating_the_final_count() {
+        use std::sync::mpsc::channel;
+
+        let queue = Queue::default();
+        let stats = Mutex::new(Stats::default());
+        let lines = Mutex::new(Vec::new());
+        let emit = |line| lock(&lines).push(line);
+        let complete = |size| {
+            queue.finish(size);
+            let mut s = lock(&stats);
+            s.record(None, PipelineCheck::Attempted(true));
+            s.report_completion(emit);
+        };
+        for n in 0..128u8 {
+            queue.push(vec![n], blake3::hash(&[n]), || 1024, || {}).unwrap();
+        }
+        {
+            let mut s = lock(&stats);
+            s.total = Some(128);
+            s.report(emit);
+        }
+        drop(Close(&queue));
+        for _ in 0..127 {
+            let (job, _) = queue.take(&|| (1, None)).unwrap();
+            complete(job.capacity());
+        }
+        let (last, _) = queue.take(&|| (1, None)).unwrap();
+        assert_eq!(*lock(&lines), ["PROGRESS 0/128", "PROGRESS 64/128"]);
+
+        let timeout = Duration::from_secs(3);
+        let before_final = std::thread::scope(|scope| {
+            let (tx, rx) = channel();
+            let (release, resume) = channel();
+            let (q, s) = (&queue, &stats);
+            scope.spawn(move || {
+                let mut ticks = 0;
+                q.report_status(Duration::from_millis(10), |_| unreachable!(), || {
+                    ticks += 1;
+                    if ticks == 3 {
+                        // Let the worker publish 128 before this late tick reads stats.
+                        let _ = tx.send(());
+                        let _ = resume.recv_timeout(timeout);
+                    }
+                    lock(s).report(emit);
+                }, || unreachable!());
+            });
+            let observed = rx.recv_timeout(timeout);
+            let snapshot = lock(&lines).clone();
+            // Drain even on timeout, before asserting on the listener.
+            complete(last.capacity());
+            drop(Close(&queue));
+            let _ = release.send(());
+            observed.unwrap();
+            snapshot
+        });
+        assert_eq!(before_final, ["PROGRESS 0/128", "PROGRESS 64/128", "PROGRESS 127/128"]);
+        assert_eq!(*lock(&lines), [
+            "PROGRESS 0/128", "PROGRESS 64/128", "PROGRESS 127/128", "PROGRESS 128/128",
+        ]);
+    }
+
+    #[test]
+    fn worker_unwind_wakes_listener_with_an_unfinished_job() {
+        use std::sync::mpsc::channel;
+
+        let queue = Queue::default();
+        queue.push(vec![1], blake3::hash(&[1]), || 8, || {}).unwrap();
+        let (job, _) = queue.take(&|| (1, Some(MemoryLimit::Commit))).unwrap();
+        drop(Close(&queue));
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let (limit_tx, limit_rx) = channel();
+            let (done_tx, done_rx) = channel();
+            let q = &queue;
+            scope.spawn(move || {
+                q.report_status(Duration::from_secs(30), |line| limit_tx.send(line).unwrap(), || {}, || unreachable!());
+                let _ = done_tx.send(());
+            });
+            let limit = limit_rx.recv_timeout(timeout);
+            let worker = scope.spawn(|| {
+                let _worker = Close(&queue);
+                panic!("synthetic failure before finish");
+            });
+            let panicked = worker.join().is_err();
+            let result = done_rx.recv_timeout(timeout);
+            if result.is_err() {
+                // Rescue a listener that incorrectly waits for active to reach zero.
+                queue.finish(job.capacity());
+                drop(Close(&queue));
+            }
+            assert!(panicked);
+            assert_eq!(limit.unwrap(), "COMPILE_LIMIT commit 1");
+            result.unwrap();
+        });
+    }
+
+    #[test]
+    fn ram_recovery_runs_outside_the_queue_lock_during_discovery_and_at_eof() {
+        use std::sync::mpsc::channel;
+
+        for at_eof in [false, true] {
+            let queue = Queue::default();
+            for n in [1, 2] {
+                queue.push(vec![n], blake3::hash(&[n]), || 8, || {}).unwrap();
+            }
+            let first = queue.take(&|| (1, Some(MemoryLimit::Ram))).unwrap();
+            if at_eof {
+                drop(Close(&queue));
+            }
+            // At EOF recovery must not wait for the next progress tick.
+            let interval = if at_eof { Duration::from_secs(60) } else { Duration::from_millis(10) };
+            let (tx, rx) = channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    queue.report_status(interval, |_| {}, || {}, || {
+                        let _ = tx.send(queue.state.try_lock().is_ok());
+                    });
+                });
+                let unlocked = rx.recv_timeout(Duration::from_secs(3));
+                queue.finish(first.0.capacity());
+                let last = queue.take(&|| (2, None)).unwrap();
+                queue.finish(last.0.capacity());
+                drop(Close(&queue));
+                assert_eq!(unlocked, Ok(true));
+            });
+        }
+    }
+
+    #[test]
+    fn compile_limit_reports_changes_without_any_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let queue = Queue::default();
+        for n in [1, 2, 3] {
+            queue.push(vec![n], blake3::hash(&[n]), || 3, || {}).unwrap();
+        }
+        // Two calls stuck in the driver, one waiting for a slot after EOF.
+        let first = queue.take(&|| (3, None)).unwrap();
+        let second = queue.take(&|| (3, None)).unwrap();
+        drop(Close(&queue));
+        let phase = AtomicUsize::new(0);
+        let (tx, rx) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| queue.report_status(PROGRESS_INTERVAL, |line| tx.send(line).unwrap(), || {}, || {}));
+            let last = scope.spawn(|| {
+                let _worker = Close(&queue);
+                queue.take(&|| match phase.load(Ordering::Acquire) {
+                    0 => (2, Some(MemoryLimit::Commit)),
+                    1 => (2, Some(MemoryLimit::Ram)),
+                    2 => (1, Some(MemoryLimit::Ram)),
+                    _ => (3, None),
+                }).unwrap()
+            });
+            let mut messages = Vec::new();
+            for next in 1..=4 {
+                messages.push(rx.recv_timeout(Duration::from_secs(3)));
+                phase.store(next, Ordering::Release);
+            }
+            // Always release blocked workers before checking the result.
+            queue.finish(first.0.capacity());
+            queue.finish(second.0.capacity());
+            let job = last.join().unwrap();
+            queue.finish(job.0.capacity());
+            assert_eq!(job.0, [3]);
+            let lines: Vec<_> = messages.into_iter().map(|message| message.unwrap()).collect();
+            assert_eq!(lines, [
+                "COMPILE_LIMIT commit 2", "COMPILE_LIMIT ram 2", "COMPILE_LIMIT ram 1", "COMPILE_LIMIT none 0",
+            ]);
+        });
+        assert!(rx.try_recv().is_err());
+        assert_eq!(lock(&queue.state).active, 0);
+    }
+
+    #[test]
+    fn preparation_resolves_the_game_profile_without_creating_it() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("vodka-prep-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let cfg = larp_core::Config {
+            game_dir: Some(dir.clone()),
+            data_dir: dir.join("data"),
+            ..Default::default()
+        };
+        let manifest = dir.join("MicrosoftGame.config");
+        std::fs::write(&manifest, "<Game><TitleId>00ab4321</TitleId></Game>")?;
+        let expected = cfg.data_dir.join("00AB4321/settings.ini");
+        assert_eq!(settings_path(&cfg, std::slice::from_ref(&dir)), expected);
+        assert_eq!(settings_path(&cfg, &[dir.join("archive.rpf")]), expected);
+        std::fs::remove_file(manifest)?;
+        assert_eq!(settings_path(&cfg, &[]), cfg.data_dir.join("00000000/settings.ini"));
+        assert!(!cfg.data_dir.exists());
+        std::fs::remove_dir(dir)
+    }
+
+    #[test]
     fn pipeline_counts_separate_failures_from_skips() {
+        use PipelineCheck::*;
         let mut s = Stats::default();
-        for result in [None, Some(false), Some(true), None, Some(true)] {
-            s.record_pipeline(result);
+        for check in [NotRequested, Attempted(false), Attempted(true), UnsupportedMesh,
+            Attempted(true), DeferredAfterCrash(42)] {
+            s.record(None, check);
         }
         assert_eq!((s.pipelines, s.failed_pipelines, s.skipped), (2, 1, 0));
+        assert_eq!((s.done, s.unsupported_mesh, s.deferred_after_crash), (6, 1, 1));
+        s.total = Some(6);
+        let mut progress = Vec::new();
+        s.report_completion(|line| progress.push(line));
+        assert_eq!(progress, ["PROGRESS 6/6"]);
+    }
+
+    #[test]
+    fn unsupported_mesh_is_prepared_but_failed_translation_is_skipped() {
+        let mut s = Stats::default();
+        let check = PrepareMode::Full.check_resolved(HwStage::Ms, false, Some(false), || unreachable!());
+        s.record(None, check);
+        s.record(Some(("bad shader", blake3::hash(b"bad"))), PipelineCheck::NotRequested);
+        assert!(s.skipped_reasons.lines()[0].starts_with("skipped      1 x bad shader ("));
+        assert_eq!((s.done, s.done - s.skipped, s.skipped), (2, 1, 1));
+        assert_eq!((s.unsupported_mesh, s.pipelines, s.failed_pipelines), (1, 0, 0));
+    }
+
+    #[test]
+    fn supported_or_unknown_mesh_and_non_mesh_stages_still_reach_the_driver() {
+        let mut s = Stats::default();
+        for stage in [HwStage::Cs, HwStage::Ps, HwStage::Vs] {
+            s.record(None, PrepareMode::Full.check_resolved(stage, false, Some(false), || PipelineCheck::Attempted(true)));
+        }
+        s.record(None, PrepareMode::Full.check_resolved(HwStage::Ms, false, Some(true), || PipelineCheck::Attempted(true)));
+        s.record(None, PrepareMode::Full.check_resolved(HwStage::Ms, false, None, || PipelineCheck::Attempted(false)));
+        assert_eq!((s.pipelines, s.failed_pipelines, s.unsupported_mesh, s.skipped), (4, 1, 0, 0));
+    }
+
+    #[test]
+    fn resolved_replacement_stage_obeys_mode_before_mesh_support() {
+        use PrepareMode::*;
+        let check = |mode: PrepareMode, drawn| {
+            mode.check_resolved(HwStage::Ms, drawn, Some(false), || unreachable!())
+        };
+        assert!(matches!(check(Fast, true), PipelineCheck::NotRequested));
+        assert!(matches!(check(Balanced, false), PipelineCheck::NotRequested));
+        assert!(matches!(check(Balanced, true), PipelineCheck::UnsupportedMesh));
+        assert!(matches!(check(Full, false), PipelineCheck::UnsupportedMesh));
     }
 
     #[test]
@@ -397,7 +1627,8 @@ mod tests {
             let mut ids = Vec::new();
             let result = scan(
                 std::slice::from_ref(&path),
-                |bytes, _| {
+                None,
+                |bytes, _, _| {
                     ids.push(bytes[4]);
                     anyhow::bail!("queue closed")
                 },
@@ -429,7 +1660,8 @@ mod tests {
         let mut prepared = Vec::new();
         let (n, _) = scan(
             &paths,
-            |bytes, _| {
+            None,
+            |bytes, _, _| {
                 prepared.push(bytes);
                 Ok(())
             },
@@ -460,7 +1692,8 @@ mod tests {
         assert_eq!(
             scan(
                 &paths,
-                |bytes, _| {
+                None,
+                |bytes, _, _| {
                     prepared.push(bytes);
                     Ok(())
                 },
@@ -478,8 +1711,48 @@ mod tests {
     }
 
     #[test]
+    fn discovery_prunes_only_canonical_nested_output_per_input() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("prep-scan-{}-{nonce}", std::process::id()));
+        let input = root.join("input");
+        let cache = input.join("portable/CachE");
+        let shaders = cache.join("shaders/ab");
+        let sibling = cache.join("pipelines");
+        let prefix = input.join("portable/cache-old");
+        let same_name = input.join("elsewhere/CachE");
+        for dir in [&shaders, &sibling, &prefix, &same_name] {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(prefix.join("a"), dxbc_fixture(1))?;
+        std::fs::write(same_name.join("b"), dxbc_fixture(2))?;
+        let counts = |roots: &[PathBuf], output: &Path| {
+            let mut files = 0;
+            let mut ids = Vec::new();
+            let (unique, _) = scan_with_interval(roots, Some(output), Duration::ZERO,
+                |data, _, _| { ids.push(data[4]); Ok(()) }, |n, _| files = n).unwrap();
+            ids.sort_unstable();
+            (files, unique, ids)
+        };
+        for (mode, id) in [(PrepareMode::Fast, 3), (PrepareMode::Full, 4)] {
+            for pass in 0..2 {
+                assert_eq!(counts(std::slice::from_ref(&input), &cache), (2, 2, vec![1, 2]));
+                std::fs::write(shaders.join(format!("{mode:?}-{pass}")), dxbc_fixture(id))?;
+                std::fs::write(sibling.join("extra"), dxbc_fixture(5))?;
+            }
+        }
+        assert_eq!(counts(std::slice::from_ref(&cache), &cache), (5, 3, vec![3, 4, 5]));
+        assert_eq!(counts(&[input.clone(), shaders.clone(), sibling.join("extra")], &cache),
+            (7, 5, vec![1, 2, 3, 4, 5]));
+        assert_eq!(counts(&[root.join("missing"), input.clone()], &root.join("absent")),
+            (7, 5, vec![1, 2, 3, 4, 5]));
+        #[cfg(windows)]
+        assert_eq!(counts(std::slice::from_ref(&input), &input.join("PORTABLE/cache")), (2, 2, vec![1, 2]));
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn empty_scan_ends_immediately() {
-        let (count, _) = scan(&[], |_, _| unreachable!(), |_, _| unreachable!()).unwrap();
+        let (count, _) = scan(&[], None, |_, _, _| unreachable!(), |_, _| unreachable!()).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -491,7 +1764,8 @@ mod tests {
             scope.spawn(|| {
                 let _worker = Close(&q);
                 let mut sizes = Vec::new();
-                while let Some((bytes, _)) = q.take(&|| 1) {
+                while let Some((bytes, hash)) = q.take(&|| (1, None)) {
+                    assert_eq!(hash, blake3::hash(&bytes));
                     sizes.push(bytes.len());
                     let s = lock(&q.state);
                     assert!(s.bytes <= 100 || (s.bytes == bytes.len() && s.waiting.is_empty()));
@@ -501,7 +1775,9 @@ mod tests {
                 assert_eq!(sizes, [40, 40, 40, 10, 200, 5]);
             });
             for size in [40, 40, 40, 10, 200, 5] {
-                q.push(vec![0; size], false, 100).unwrap();
+                let bytes = vec![0; size];
+                let hash = blake3::hash(&bytes);
+                q.push(bytes, hash, || 100, || {}).unwrap();
             }
         });
         assert_eq!(lock(&q.state).bytes, 0);
@@ -510,12 +1786,54 @@ mod tests {
     #[test]
     fn a_stopped_worker_releases_a_blocked_producer() {
         let q = Queue::default();
-        q.push(vec![0; 32], false, 32).unwrap();
+        q.push(vec![0; 32], blake3::hash(&[]), || 32, || {}).unwrap();
         std::thread::scope(|scope| {
-            let blocked = scope.spawn(|| q.push(vec![0; 32], false, 32));
+            let blocked = scope.spawn(|| q.push(vec![0; 32], blake3::hash(&[]), || 32, || {}));
             drop(Close(&q));
             assert!(blocked.join().unwrap().is_err());
         });
+    }
+
+    #[test]
+    fn a_throttled_worker_notices_more_memory_without_another_push_or_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let queue = Queue::default();
+        for n in [1, 2] {
+            queue.push(vec![n], blake3::hash(&[n]), || 2, || {}).unwrap();
+        }
+        let first = queue.take(&|| (1, Some(MemoryLimit::Commit))).unwrap();
+        drop(Close(&queue)); // No more pushes or EOF notifications.
+        let slots = AtomicUsize::new(1);
+        let (checked_tx, checked_rx) = channel();
+        let (taken_tx, taken_rx) = channel();
+        std::thread::scope(|scope| {
+            let queue = &queue;
+            let slots = &slots;
+            scope.spawn(move || {
+                let job = queue
+                    .take(&|| {
+                        let n = slots.load(Ordering::Acquire);
+                        if n == 1 {
+                            let _ = checked_tx.send(());
+                        }
+                        (n, (n == 1).then_some(MemoryLimit::Commit))
+                    })
+                    .unwrap();
+                queue.finish(job.0.capacity());
+                let _ = taken_tx.send(job.0);
+            });
+            let checked = checked_rx.recv_timeout(Duration::from_secs(5));
+            slots.store(2, Ordering::Release);
+            let result = taken_rx.recv_timeout(Duration::from_secs(3));
+            // Release even an indefinitely parked worker before asserting.
+            queue.finish(first.0.capacity());
+            checked.unwrap();
+            assert_eq!(result.unwrap(), [2]);
+        });
+        let state = lock(&queue.state);
+        assert_eq!((state.bytes, state.active, state.limit), (0, 0, None));
     }
 
     #[test]
@@ -528,16 +1846,330 @@ mod tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     let _worker = Close(&q);
-                    while let Some((bytes, _)) = q.take(&|| count.load(Ordering::Relaxed) % 4) {
+                    while let Some((bytes, _)) = q.take(&|| (count.load(Ordering::Relaxed) % 4, None)) {
                         count.fetch_add(1, Ordering::Relaxed);
                         q.finish(bytes.len());
                     }
                 });
             }
             for _ in 0..1000 {
-                q.push(vec![0; 8], false, 64).unwrap();
+                q.push(vec![0; 8], blake3::hash(&[]), || 64, || {}).unwrap();
             }
         });
         assert_eq!(count.into_inner(), 1000);
+    }
+
+    fn dxbc_fixture(id: u8) -> [u8; 32] {
+        let mut shader = [0u8; 32];
+        shader[..4].copy_from_slice(b"DXBC");
+        shader[4] = id;
+        shader[24] = 32;
+        shader
+    }
+
+    fn parse_scan_progress(line: &str) -> Option<(usize, usize, usize)> {
+        let rest = line
+            .strip_prefix("containers   scanning for shaders (files scanned: ")?
+            .strip_suffix(')')?;
+        let (files, rest) = rest.split_once(", unique shaders: ")?;
+        let (unique, processed) = rest.split_once(", processed: ")?;
+        Some((files.parse().ok()?, unique.parse().ok()?, processed.parse().ok()?))
+    }
+
+    #[test]
+    fn blocked_push_reevaluates_byte_budget_without_notification_and_keeps_oversized_item() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        assert_eq!(byte_budget(1), MAX_BYTES / 8);
+        assert_eq!(byte_budget(2), MAX_BYTES / 8);
+        assert_eq!(byte_budget(3), MAX_BYTES);
+
+        let queue = Queue::default();
+        queue.push(vec![1; 64], blake3::hash(&[1]), || 128, || {}).unwrap();
+
+        let limit = AtomicUsize::new(32);
+        let (waited_tx, waited_rx) = channel();
+        let (pushed_tx, pushed_rx) = channel();
+        std::thread::scope(|scope| {
+            let queue = &queue;
+            let limit = &limit;
+            scope.spawn(move || {
+                let mut signaled = false;
+                let result = queue.push_with(
+                    vec![2; 16],
+                    blake3::hash(&[2]),
+                    || limit.load(Ordering::Acquire),
+                    Duration::from_millis(10),
+                    || {
+                        if !signaled {
+                            signaled = true;
+                            let _ = waited_tx.send(());
+                        }
+                    },
+                );
+                let _ = pushed_tx.send(result);
+            });
+            let waited = waited_rx.recv_timeout(Duration::from_secs(3));
+            let still_blocked = pushed_rx.try_recv().is_err();
+            // Recover byte budget without completing any job or notifying space.
+            limit.store(128, Ordering::Release);
+            let pushed = pushed_rx.recv_timeout(Duration::from_secs(3));
+            if waited.is_err() || pushed.is_err() {
+                drop(Close(queue));
+            }
+            waited.unwrap();
+            assert!(still_blocked);
+            pushed.unwrap().unwrap();
+        });
+        assert_eq!(lock(&queue.state).bytes, 80);
+
+        for expected in [64, 16] {
+            let job = queue.take(&|| (2, None)).unwrap();
+            assert_eq!(job.0.len(), expected);
+            queue.finish(job.0.capacity());
+        }
+        assert_eq!(lock(&queue.state).bytes, 0);
+
+        // An empty queue admits a single oversized item immediately without polling.
+        let limit_calls = AtomicUsize::new(0);
+        let wait_calls = AtomicUsize::new(0);
+        queue
+            .push_with(
+                vec![3; 200],
+                blake3::hash(&[3]),
+                || {
+                    limit_calls.fetch_add(1, Ordering::Relaxed);
+                    32
+                },
+                Duration::from_secs(60),
+                || {
+                    wait_calls.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+        assert_eq!(limit_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(wait_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(lock(&queue.state).bytes, 200);
+        let oversized = queue.take(&|| (1, None)).unwrap();
+        assert_eq!(oversized.0.len(), 200);
+        queue.finish(oversized.0.capacity());
+        assert_eq!(lock(&queue.state).bytes, 0);
+    }
+
+    #[test]
+    fn blocked_scan_reports_worker_progress_and_stops_at_eof() -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{TryRecvError, channel};
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("vodka-progress-{}-{nonce}", std::process::id()));
+        let mut data = Vec::new();
+        for id in 1..=4 {
+            data.extend_from_slice(&dxbc_fixture(id));
+        }
+        std::fs::write(&path, data)?;
+
+        let queue = Queue::default();
+        let stats = Mutex::new(Stats::default());
+        let saw_report_after_eof = AtomicBool::new(false);
+        let (blocked_tx, blocked_rx) = channel();
+        let (report_tx, report_rx) = channel();
+        let mut lines = Vec::new();
+
+        let (blocked, saw_first, saw_second, total_before_eof, disconnected, scan_result) =
+            std::thread::scope(|scope| {
+                let queue = &queue;
+                let stats = &stats;
+                let saw_report_after_eof = &saw_report_after_eof;
+                let path = &path;
+                let scanner = scope.spawn(move || {
+                    let mut submitted = 0usize;
+                    let mut signaled = false;
+                    let mut reporter = ScanReporter::new(|line| {
+                        let _ = report_tx.send(line);
+                    });
+                    let result = scan_with_interval(
+                        std::slice::from_ref(path),
+                        None,
+                        Duration::from_millis(10),
+                        |bytes, hash, on_wait| {
+                            submitted += 1;
+                            let cap = if submitted < 4 { 1024 } else { 32 };
+                            queue.push_with(
+                                bytes,
+                                hash,
+                                || {
+                                    if cap == 32 && !signaled {
+                                        signaled = true;
+                                        let _ = blocked_tx.send(());
+                                    }
+                                    cap
+                                },
+                                Duration::from_millis(10),
+                                on_wait,
+                            )
+                        },
+                        |files, unique| {
+                            let s = lock(stats);
+                            if s.total.is_some() {
+                                saw_report_after_eof.store(true, Ordering::Release);
+                            }
+                            reporter.report(files, unique, s.done);
+                        },
+                    );
+                    if let Ok((total, _)) = &result {
+                        lock(stats).total = Some(*total);
+                    }
+                    drop(Close(queue));
+                    result
+                });
+
+                let wait_for_processed = |want: usize, lines: &mut Vec<String>| -> bool {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                        match report_rx.recv_timeout(remaining) {
+                            Ok(line) => {
+                                let matched = parse_scan_progress(&line) == Some((1, 4, want));
+                                lines.push(line);
+                                if matched {
+                                    return true;
+                                }
+                            }
+                            Err(_) => return false,
+                        }
+                    }
+                    false
+                };
+
+                let blocked = blocked_rx.recv_timeout(Duration::from_secs(3));
+                let mut saw_first = false;
+                let mut saw_second = false;
+                let mut total_before_eof = None;
+                if blocked.is_ok() {
+                    // Finish two jobs while the fourth stays blocked on the 32-byte cap.
+                    let first = queue.take(&|| (4, None)).unwrap();
+                    queue.finish(first.0.capacity());
+                    lock(stats).done += 1;
+                    saw_first = wait_for_processed(1, &mut lines);
+
+                    let second = queue.take(&|| (4, None)).unwrap();
+                    queue.finish(second.0.capacity());
+                    lock(stats).done += 1;
+                    saw_second = wait_for_processed(2, &mut lines);
+                    total_before_eof = lock(stats).total;
+
+                    // Draining the third item lets the fourth enter and scan reach EOF.
+                    while let Some(job) = queue.take(&|| (4, None)) {
+                        queue.finish(job.0.capacity());
+                        lock(stats).done += 1;
+                    }
+                } else {
+                    drop(Close(queue));
+                }
+                let scan_result = scanner.join().unwrap();
+                while let Ok(line) = report_rx.try_recv() {
+                    lines.push(line);
+                }
+                let disconnected = matches!(report_rx.try_recv(), Err(TryRecvError::Disconnected));
+                (blocked, saw_first, saw_second, total_before_eof, disconnected, scan_result)
+            });
+
+        let _ = std::fs::remove_file(&path);
+        blocked.unwrap();
+        assert!(saw_first, "expected processed: 1 while push blocked; got {lines:?}");
+        assert!(saw_second, "expected processed: 2 while push blocked; got {lines:?}");
+        assert_eq!(total_before_eof, None);
+        assert!(disconnected);
+        assert!(!saw_report_after_eof.load(Ordering::Acquire));
+        assert_eq!(scan_result.unwrap().0, 4);
+        assert_eq!(lock(&stats).done, 4);
+        assert_eq!(lock(&stats).total, Some(4));
+        assert_eq!(lock(&queue.state).bytes, 0);
+
+        let parsed: Vec<_> = lines
+            .iter()
+            .map(|line| parse_scan_progress(line).expect("launcher-compatible scan progress line"))
+            .collect();
+        assert!(!parsed.is_empty());
+        for pair in parsed.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!(a.0 <= b.0 && a.1 <= b.1 && a.2 <= b.2, "counters regressed: {parsed:?}");
+            assert_ne!(a, b, "duplicate scan progress report: {parsed:?}");
+        }
+        assert!(parsed.iter().all(|&(_, unique, processed)| processed <= unique));
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_scan_stops_reporting_on_worker_abort() -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("vodka-abort-{}-{nonce}", std::process::id()));
+        let mut data = Vec::new();
+        for id in 1..=3 {
+            data.extend_from_slice(&dxbc_fixture(id));
+        }
+        std::fs::write(&path, data)?;
+
+        let queue = Queue::default();
+        let submitted = AtomicUsize::new(0);
+        let (blocked_tx, blocked_rx) = channel();
+        let reports = Mutex::new(Vec::new());
+
+        let (blocked, before_abort, scan_result) = std::thread::scope(|scope| {
+            let queue = &queue;
+            let submitted = &submitted;
+            let reports = &reports;
+            let path = &path;
+            let scanner = scope.spawn(move || {
+                let mut signaled = false;
+                let mut reporter = ScanReporter::new(|line| lock(reports).push(line));
+                scan_with_interval(
+                    std::slice::from_ref(path),
+                    None,
+                    Duration::ZERO,
+                    |bytes, hash, on_wait| {
+                        let n = submitted.fetch_add(1, Ordering::AcqRel) + 1;
+                        queue.push_with(
+                            bytes,
+                            hash,
+                            || {
+                                if n == 2 && !signaled {
+                                    signaled = true;
+                                    let _ = blocked_tx.send(());
+                                }
+                                32
+                            },
+                            Duration::from_secs(60),
+                            on_wait,
+                        )
+                    },
+                    |files, unique| reporter.report(files, unique, 0),
+                )
+            });
+
+            let blocked = blocked_rx.recv_timeout(Duration::from_secs(3));
+            let before_abort = lock(reports).len();
+            // Simulate a failed worker closing the queue while the producer is blocked.
+            drop(Close(queue));
+            let scan_result = scanner.join().unwrap();
+            (blocked, before_abort, scan_result)
+        });
+
+        let _ = std::fs::remove_file(&path);
+        blocked.unwrap();
+        assert_eq!(before_abort, 1);
+        assert_eq!(
+            scan_result.unwrap_err().to_string(),
+            "shader worker exited during discovery"
+        );
+        assert_eq!(submitted.load(Ordering::Acquire), 2);
+        assert_eq!(lock(&reports).len(), before_abort);
+        Ok(())
     }
 }

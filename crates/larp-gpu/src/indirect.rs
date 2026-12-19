@@ -41,8 +41,8 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
-// Build once when compiling the clamp. The shader writes exactly the records
-// draw.rs executes, with the same group bases and scratch stride.
+// Build once when compiling the clamp. Even when draw.rs can skip a suffix,
+// the shader writes the full set with the same group bases and scratch stride.
 fn clamp_source(parts: u32) -> String {
     format!(
         "static const uint SPLIT = {parts}u;\n\
@@ -474,21 +474,83 @@ fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
-/// Validates record alignment and returns the scratch byte size `stride * records`.
-fn validate_layout(
+/// Check both the title's resource-relative offsets and the host offsets
+/// after resolving aliases. Their buffer starts need not coincide.
+pub(crate) fn aligned_offsets(src: u64, count: Option<u64>) -> bool {
+    src.is_multiple_of(4) && count.is_none_or(|off| off.is_multiple_of(4))
+}
+
+/// Shared by ordinary indirect execution and the scratch passes.
+fn record_bytes(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
     let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+    if stride < min || !stride.is_multiple_of(4) || !aligned_offsets(src_offset, count_offset) {
         return None;
     }
-    if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
-        return None;
+    Some(u64::from(stride) * u64::from(records))
+}
+
+// Each scratch pass uses 32-bit byte offsets and dispatches a single
+// row of groups with 64 threads each. Neither limit applies to the
+// original argument buffer when the host executes it directly.
+const RECORDS_PER_GROUP: u32 = 64;
+
+fn validate_layout(
+    spec: (u32, u32, u32),
+    src_offset: u64,
+    count_offset: Option<u64>,
+) -> Option<u64> {
+    let bytes = record_bytes(spec, src_offset, count_offset)?;
+    (bytes <= u64::from(u32::MAX) && spec.2.div_ceil(RECORDS_PER_GROUP) <= PART).then_some(bytes)
+}
+
+/// A title buffer before a shadow lookup can widen it to an alias or an
+/// entire allocation. Offsets are relative to this particular resource.
+#[derive(Clone, Copy)]
+pub(crate) struct Buffer {
+    pub base: u64,
+    pub width: u64,
+    pub offset: u64,
+}
+
+impl Buffer {
+    fn address(self, len: u64) -> Option<u64> {
+        if self.base == 0 || self.offset.checked_add(len)? > self.width {
+            return None;
+        }
+        let at = self.base.checked_add(self.offset)?;
+        at.checked_add(len)?;
+        Some(at)
     }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
-    (bytes <= u64::from(u32::MAX)).then_some(bytes)
+}
+
+pub(crate) struct Records {
+    pub buffer_start: u64,
+    pub address: u64,
+    pub bytes: u64,
+    pub counter: Option<u64>,
+}
+
+/// The GPU count may be written later. Validate the full maximum now,
+/// even when a counter will limit execution to fewer records.
+pub(crate) fn records(
+    spec: (u32, u32, u32),
+    arguments: Buffer,
+    count: Option<Buffer>,
+) -> Option<Records> {
+    let bytes = record_bytes(spec, arguments.offset, count.map(|b| b.offset))?;
+    Some(Records {
+        buffer_start: arguments.base,
+        address: arguments.address(bytes)?,
+        bytes,
+        counter: match count {
+            Some(b) => Some(b.address(4)?),
+            None => None,
+        },
+    })
 }
 
 /// Shared by the clamp and the host's spending diagnostics (rinsrevenge,
@@ -496,18 +558,79 @@ fn validate_layout(
 pub(crate) const BUDGET: u32 = 1 << 27;
 
 /// FinalGather needs up to eight groups per 16x16 tile (four in checkerboard
-/// mode). Four parts cover 32,767 full-rate tiles. Larger requests fall back
-/// to one part. The GPU can write the count after recording. Neither the
-/// output size nor a previous upscale dispatch establishes this grid.
+/// mode). Six parts cover 49,151 full-rate tiles, including native 5120x2160.
+/// Larger requests fall back to one part. The GPU can write the count after
+/// recording. Neither the output size nor a previous upscale dispatch
+/// establishes this grid.
 /// Each extra part costs an ExecuteIndirect and scratch even when empty.
-pub(crate) const SPLIT: u32 = 4;
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 1f0317d (GPL-3.0-or-later).
+pub(crate) const SPLIT: u32 = 6;
+/// Per-axis limit shared by direct compute dispatches and indirect records.
 pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
 const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
+pub(crate) fn adaptive_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").is_ok_and(|s| s.trim() == "1"))
+}
+
+/// Only one-dimensional lists with a known entry layout. A texture by
+/// itself says nothing about how many times the writer can append a tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileList {
+    Gather,
+    DecalReduce,
+    DecalResolve,
+}
+
+// Two equal lists, each one word per 16x16 tile. List 1 starts at
+// tilesW * tilesH (940c2635dc1312f4). Both index within their list by
+// group >> 3, or >> 2 for checkerboarding.
+pub(crate) fn gather_groups((w, h): (u32, u32), mask: (u32, u32), list_bytes: u64) -> Option<u64> {
+    let grid = (w.div_ceil(16), h.div_ceil(16));
+    let tiles = u64::from(grid.0) * u64::from(grid.1);
+    (tiles != 0 && mask == grid && list_bytes == tiles * 2 * 4).then_some(tiles * 8)
+}
+
+// One word and one four-word mask per 8x8 group. The two variants
+// walk the same allocation from opposite ends. Allow 16x16 padding.
+pub(crate) fn decal_groups((w, h): (u32, u32), list_bytes: u64, mask_bytes: u64) -> Option<u64> {
+    let dense = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8));
+    let padded = u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 4;
+    [dense, padded].into_iter().find(|&n| n != 0 && list_bytes == n * 4 && mask_bytes == n * 16)
+}
+
+fn parts_for_groups(groups: u64) -> u32 {
+    let parts = groups.div_ceil(u64::from(PART));
+    if parts == 0 { SPLIT } else { parts.min(u64::from(SPLIT)) as u32 }
+}
+
+pub(crate) fn active_parts(
+    enabled: bool,
+    hash: &str,
+    threads: Option<[u32; 3]>,
+    inspect: impl FnOnce(TileList) -> Option<u64>,
+) -> u32 {
+    if !enabled {
+        return SPLIT;
+    }
+    let layout = match (hash, threads) {
+        ("2dc364df5d3278b8" | "940c2635dc1312f4", Some([8, 4, 1])) => TileList::Gather,
+        ("1f1fbd86759b3da2" | "b96880482a17f632", Some([64, 1, 1])) => TileList::DecalReduce,
+        ("c4183d3cbee28e8e" | "e4a9f58e3acfcf7b", Some([64, 1, 1])) => TileList::DecalResolve,
+        // The shadow counts depend on content. Neither a reflection
+        // texture (possibly half size) nor Transmission establishes the
+        // writer's grid. This also leaves redirected water unchanged.
+        _ => return SPLIT,
+    };
+    inspect(layout).map_or(SPLIT, parts_for_groups)
+}
+
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
-/// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
+/// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
+/// redirected full-resolution water resolve, into a
 /// device-local scratch buffer ([`record_clamp_at`]). Each of the [`SPLIT`]
 /// consecutive records covers up to [`PART`] groups in x, with unused
 /// records set to zero groups. Returns the buffer and its starting offset.
@@ -609,11 +732,14 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
@@ -837,6 +963,8 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // The clamp reads GPU-written arguments and counts before note_gpu_work below.
+    list.flush_pending_barriers();
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         list.note_gpu_work();
@@ -939,7 +1067,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+            l.Dispatch(records.div_ceil(RECORDS_PER_GROUP), 1, 1);
         }
     }
 }
@@ -961,6 +1089,54 @@ mod guarded_tests {
             assert!(guarded(h), "{h}");
         }
         assert!(!guarded("0000000000000000"));
+    }
+
+    #[test]
+    fn indirect_records_use_the_supplied_buffers_even_with_wider_aliases() {
+        let args = Buffer { base: 0x10000, width: 76, offset: 64 };
+        let count = Buffer { base: 0x20000, width: 8, offset: 4 };
+        for kind in [2, 10] {
+            let spec = (kind, 12, 1);
+            let r = records(spec, args, Some(count)).unwrap();
+            assert_eq!((r.address, r.bytes, r.counter), (0x10040, 12, Some(0x20004)));
+            assert!(records(spec, Buffer { width: 75, ..args }, None).is_none());
+            assert!(records(spec, Buffer { offset: 62, ..args }, None).is_none());
+            assert!(records(spec, args, Some(Buffer { width: 7, ..count })).is_none());
+            assert!(records(spec, args, Some(Buffer { offset: 2, ..count })).is_none());
+            assert!(records((kind, 12, 2), args, Some(count)).is_none());
+        }
+        let end = Buffer { base: 0x2000, width: 16, offset: 16 };
+        assert!(records((0, 16, 1), end, None).is_none());
+        let empty = records((0, 16, 0), end, None).unwrap();
+        assert_eq!((empty.address, empty.bytes), (0x2010, 0));
+        assert!(records((0, 16, 0), Buffer { offset: 20, ..end }, None).is_none());
+    }
+
+    #[test]
+    fn indirect_records_check_both_ends_and_preserve_64_bit_ranges() {
+        let args = Buffer { base: 4096, width: u64::MAX, offset: 0 };
+        let spec = (1, 24, 2);
+        assert_eq!(records(spec, args, None).unwrap().bytes, 48);
+        assert!(records((1, 16, 1), args, None).is_none());
+        assert!(records((1, 21, 1), args, None).is_none());
+        assert!(records(spec, Buffer { offset: u64::MAX - 3, ..args }, None).is_none());
+        assert!(records(spec, Buffer { base: u64::MAX - 15, ..args }, None).is_none());
+        assert!(records(spec, Buffer { base: u64::MAX - 15, offset: 16, ..args }, None).is_none());
+        assert!(records(spec, args, Some(Buffer { base: u64::MAX - 3, ..args })).is_none());
+        let big = (2, 16, 1 << 28);
+        assert_eq!(records(big, args, None).unwrap().bytes, 1 << 32);
+        assert_eq!(validate_layout(big, 0, None), None);
+    }
+
+    #[test]
+    fn indirect_host_offsets_and_scratch_dispatch_must_fit() {
+        assert!(aligned_offsets(0, Some(4)));
+        assert!(!aligned_offsets(2, Some(4)));
+        assert!(!aligned_offsets(4, Some(2)));
+        let limit = PART * RECORDS_PER_GROUP;
+        assert_eq!(validate_layout((2, 12, limit), 0, None), Some(u64::from(limit) * 12));
+        assert_eq!(validate_layout((2, 12, limit + 1), 0, None), None);
+        assert!(record_bytes((2, 12, limit + 1), 0, None).is_some());
     }
 
     #[test]
@@ -986,7 +1162,105 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_final_gathers_split_through_native_4k() {
+    fn adaptive_parts_round_up_and_preserve_the_full_clamp_limit() {
+        assert_eq!(parts_for_groups(0), SPLIT);
+        assert_eq!(parts_for_groups(65_535), 1);
+        assert_eq!(parts_for_groups(65_536), 2);
+        for n in 1..=SPLIT {
+            let edge = u64::from(n * PART);
+            assert_eq!(parts_for_groups(edge - 1), n);
+            assert_eq!(parts_for_groups(edge), n);
+            assert_eq!(parts_for_groups(edge + 1), (n + 1).min(SPLIT));
+        }
+        assert_eq!(parts_for_groups(u64::MAX), SPLIT);
+    }
+
+    #[test]
+    fn adaptive_lists_use_the_current_render_grid() {
+        // Revisit a smaller grid after an ultrawide one. Neither the
+        // display nor a previous dispatch sets the bound.
+        for (w, h, x, y, gather, decal) in [
+            (1280, 720, 80, 45, 1, 1),
+            (1920, 1080, 120, 68, 1, 1),
+            (1920, 1089, 120, 69, 2, 1),
+            (2560, 1440, 160, 90, 2, 1),
+            (3440, 1440, 215, 90, 3, 2),
+            (3840, 2160, 240, 135, 4, 2),
+            (3840, 2176, 240, 136, 4, 2),
+            (5120, 2160, 320, 135, 6, 3),
+            (7680, 4320, 480, 270, 6, 6),
+            (1279, 719, 80, 45, 1, 1),
+        ] {
+            let tiles = u64::from(x) * u64::from(y);
+            let groups = gather_groups((w, h), (x, y), tiles * 8).unwrap();
+            assert_eq!(groups, tiles * 8);
+            assert_eq!(parts_for_groups(groups), gather, "{w}x{h}");
+            let groups = decal_groups((w, h), tiles * 16, tiles * 64).unwrap();
+            assert_eq!(groups, tiles * 4);
+            assert_eq!(parts_for_groups(groups), decal, "{w}x{h}");
+        }
+        assert_eq!(decal_groups((1920, 1080), 32_400 * 4, 32_400 * 16), Some(32_400));
+        assert_eq!(decal_groups((2048, 2048), 65_536 * 4, 65_536 * 16), Some(65_536));
+    }
+
+    #[test]
+    fn adaptive_lists_require_matching_capacities() {
+        assert_eq!(gather_groups((0, 720), (0, 45), 0), None);
+        assert_eq!(gather_groups((1280, 720), (45, 80), 28_800), None);
+        assert_eq!(gather_groups((1280, 720), (80, 45), 65_280), None);
+        assert_eq!(gather_groups((1280, 720), (80, 45), 14_400), None);
+        assert_eq!(decal_groups((1280, 0), 0, 0), None);
+        assert_eq!(decal_groups((1280, 720), 14_400 * 4, 14_399 * 16), None);
+        assert_eq!(decal_groups((1280, 720), 14_400 * 4 + 1, 14_400 * 16), None);
+        assert_eq!(decal_groups((u32::MAX, u32::MAX), 4, 16), None);
+    }
+
+    #[test]
+    fn adaptive_split_is_opt_in_and_requires_a_known_one_dimensional_list() {
+        for &hash in OVER {
+            let (shape, layout) = match hash {
+                "2dc364df5d3278b8" | "940c2635dc1312f4" => ([8, 4, 1], TileList::Gather),
+                "1f1fbd86759b3da2" | "b96880482a17f632" => ([64, 1, 1], TileList::DecalReduce),
+                "c4183d3cbee28e8e" | "e4a9f58e3acfcf7b" => ([64, 1, 1], TileList::DecalResolve),
+                _ => {
+                    for shape in [[8, 4, 1], [64, 1, 1], [8, 8, 1]] {
+                        assert_eq!(active_parts(true, hash, Some(shape), |_| unreachable!()), SPLIT);
+                    }
+                    continue;
+                }
+            };
+            assert_eq!(active_parts(false, hash, Some(shape), |_| unreachable!()), SPLIT);
+            assert_eq!(active_parts(true, hash, Some(shape), |_| None), SPLIT);
+            for other in [None, Some([8, 4, 2]), Some([1, 64, 1])] {
+                assert_eq!(active_parts(true, hash, other, |_| unreachable!()), SPLIT);
+            }
+            for (groups, expected) in [(65_280, 1), (115_200, 2), (345_600, SPLIT)] {
+                let n = active_parts(true, hash, Some(shape), |actual| {
+                    assert_eq!(actual, layout);
+                    Some(groups)
+                });
+                assert_eq!(n, expected, "{hash}");
+            }
+        }
+        for hash in ["9a33a94e28209a2f", "unknown"] {
+            assert_eq!(active_parts(true, hash, Some([8, 4, 1]), |_| unreachable!()), SPLIT);
+        }
+    }
+
+    #[test]
+    fn oversized_scattering_and_trail_passes_split_in_parts() {
+        // #2652: the trail map requests 65,536 groups at any size.
+        // Both scattering passes can also exceed the D3D12 limit of
+        // 65,535 groups in x at high render resolutions.
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert!(OVER.binary_search(&hash).is_ok(), "{hash}");
+            assert_eq!(bounded(hash), None, "{hash}");
+            assert_eq!(split_flags(hash), IN_PARTS, "{hash}");
+        }
+    }
+
+    #[test]
+    fn both_final_gathers_split_through_native_5k2k() {
         assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]));
         for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
             assert_eq!(bounded(hash), None, "{hash}");
@@ -1008,6 +1282,8 @@ mod tests {
             (5120, 1440, 4),
             (3840, 2160, 4),
             (3840, 2176, 4), // padded to 136 tile rows
+            (5120, 2160, 6),
+            (5120, 2176, 6),
         ] {
             let groups = width.div_ceil(16) * height.div_ceil(16) * 8;
             assert_eq!(groups.div_ceil(PART), parts, "{width}x{height}");
@@ -1039,12 +1315,14 @@ mod tests {
     #[test]
     fn split_records_fit_the_host_signature_and_scratch() {
         assert_eq!(PART, 65_535);
-        assert_eq!(SPLIT_BYTES, 48);
+        assert_eq!(SPLIT_BYTES, 72);
         assert_eq!(BUDGET, 1 << 27);
         let source = clamp_source(SPLIT);
+        assert!(source.contains(&format!("static const uint SPLIT = {SPLIT}u;")));
         assert!(source.contains("static const uint GROUPS = 1u << 20;"));
         assert!(source.contains(&format!("static const uint BUDGET = {BUDGET}u;")));
-        assert_eq!(SPLIT * PART / 8, 32_767);
+        assert_eq!(SPLIT * PART, 393_210);
+        assert_eq!(SPLIT * PART / 8, 49_151);
         assert_eq!(Some(PART_BYTES as u32), min_stride(2));
         assert_eq!(validate_layout((2, PART_BYTES as u32, SPLIT), 0, None), Some(SPLIT_BYTES));
         assert_eq!(SPLIT_BYTES, size_of::<[[u32; 3]; SPLIT as usize]>() as u64);
@@ -1055,6 +1333,11 @@ mod tests {
     #[ignore = "requires a physical AMD D3D12 adapter"]
     fn amd_hardware_clamp_readback() -> windows::core::Result<()> {
         let device = crate::host::amd_test_device()?;
+        let (records, words) = amd_readback::<{ SPLIT as usize }>(&device, 345_600, 0)?;
+        assert_eq!(records, [PART, PART, PART, PART, PART, 17_925].map(|x| [x, 1, 1]));
+        assert_eq!(words[0], 345_600 * 64);
+        assert_eq!(words[5], 0);
+
         let (records, words) = amd_readback::<4>(&device, 2 * PART + 7, 0)?;
         assert_eq!(records, [[PART, 1, 1], [PART, 1, 1], [7, 1, 1], [0, 1, 1]]);
         assert_eq!(words[0], (2 * PART + 7) * 64);
@@ -1220,6 +1503,10 @@ mod tests {
     // Adapted from larpcity/larp via KleynArt's #601. Read the real clamp
     // output so a shader regression cannot pass by matching a CPU model.
     fn split_on_card(given: [u32; 3]) -> [[u32; 3]; SPLIT as usize] {
+        split_on_card_for("2dc364df5d3278b8", given)
+    }
+
+    fn split_on_card_for(hash: &str, given: [u32; 3]) -> [[u32; 3]; SPLIT as usize] {
         use crate::hostmem::Pool;
 
         let host = host().expect("D3D12 host");
@@ -1227,7 +1514,7 @@ mod tests {
         // SAFETY: the mapped upload buffer holds one dispatch record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0), "2dc364df5d3278b8").unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
         clamp.close();
         host.execute(&[&clamp]);
 
@@ -1253,28 +1540,47 @@ mod tests {
 
     #[test]
     #[ignore = "requires D3D12 to run the clamp and read back its records"]
+    fn water_resolve_records_preserve_every_group_at_native_4k() {
+        for (tiles, expected) in [
+            (16_383, [65_532, 0, 0, 0, 0, 0]),
+            (16_384, [PART, 1, 0, 0, 0, 0]),
+            (240 * 135, [PART, 64_065, 0, 0, 0, 0]),
+            (240 * 136, [PART, 65_025, 0, 0, 0, 0]),
+        ] {
+            let records = split_on_card_for("9a33a94e28209a2f", [4 * tiles, 1, 1]);
+            assert_eq!(records, expected.map(|x| [x, 1, 1]));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to run the clamp and read back its records"]
     fn the_card_writes_every_group_into_one_part() {
         for (given, expected) in [
-            (0, [0, 0, 0, 0]),
-            (1, [1, 0, 0, 0]),
-            (PART, [PART, 0, 0, 0]),
-            (PART + 1, [PART, 1, 0, 0]),
-            (131_070, [PART, PART, 0, 0]),
-            (131_071, [PART, PART, 1, 0]),
-            (16_384 * 8, [PART, PART, 2, 0]),
-            (153_920, [PART, PART, 22_850, 0]),
-            (3 * PART, [PART, PART, PART, 0]),
-            (3 * PART + 1, [PART, PART, PART, 1]),
-            (259_200, [PART, PART, PART, 62_595]),
-            (262_140, [PART; 4]),
+            (0, [0, 0, 0, 0, 0, 0]),
+            (1, [1, 0, 0, 0, 0, 0]),
+            (PART, [PART, 0, 0, 0, 0, 0]),
+            (PART + 1, [PART, 1, 0, 0, 0, 0]),
+            (131_070, [PART, PART, 0, 0, 0, 0]),
+            (131_071, [PART, PART, 1, 0, 0, 0]),
+            (16_384 * 8, [PART, PART, 2, 0, 0, 0]),
+            (153_920, [PART, PART, 22_850, 0, 0, 0]),
+            (3 * PART, [PART, PART, PART, 0, 0, 0]),
+            (3 * PART + 1, [PART, PART, PART, 1, 0, 0]),
+            (259_200, [PART, PART, PART, 62_595, 0, 0]),
+            (262_140, [PART, PART, PART, PART, 0, 0]),
+            (262_141, [PART, PART, PART, PART, 1, 0]),
+            (345_600, [PART, PART, PART, PART, PART, 17_925]),
+            (393_210, [PART; 6]),
             // Beyond capacity the original single-dispatch clamp still applies.
-            (262_141, [PART, 0, 0, 0]),
-            (u32::MAX, [PART, 0, 0, 0]),
+            (393_211, [PART, 0, 0, 0, 0, 0]),
+            (u32::MAX, [PART, 0, 0, 0, 0, 0]),
         ] {
             assert_eq!(split_on_card([given, 1, 1]), expected.map(|x| [x, 1, 1]), "{given}");
         }
         // Multi-dimensional dispatches must never opt into the extended X range.
-        assert_eq!(split_on_card([PART + 1, 2, 1]), [[PART, 2, 1], [0, 2, 1], [0, 2, 1], [0, 2, 1]]);
+        let mut expected = [[0, 2, 1]; SPLIT as usize];
+        expected[0][0] = PART;
+        assert_eq!(split_on_card([PART + 1, 2, 1]), expected);
     }
 
     #[test]

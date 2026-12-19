@@ -283,3 +283,32 @@ fn alike(a: &Shape, b: &Shape) -> bool {
         && a.wave == b.wave
         && b.dominated
 }
+
+// Regression coverage for hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::{MeshExact, meshexact};
+    use std::panic::{catch_unwind, panic_any};
+
+    #[test]
+    fn failed_exact_lowering_restores_verify_then_releases_the_override() {
+        assert!(!meshexact::forced());
+        meshexact::with_mode(MeshExact::Verify, || {
+            let failed = catch_unwind(|| {
+                meshexact::with_mode(MeshExact::Live, || panic_any(meshexact::mesh_exact()))
+            })
+            .unwrap_err();
+            assert_eq!(failed.downcast_ref(), Some(&MeshExact::Live));
+            assert!(meshexact::forced());
+            assert_eq!(meshexact::mesh_exact(), MeshExact::Verify);
+        });
+        assert!(!meshexact::forced());
+
+        let failed = catch_unwind(|| {
+            meshexact::with_mode(MeshExact::Verify, || panic_any(meshexact::forced()))
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&true));
+        assert!(!meshexact::forced());
+    }
+}

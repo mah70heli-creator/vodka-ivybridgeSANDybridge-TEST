@@ -12,13 +12,13 @@
 //! `LARP_CORES` says what is done:
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
+//!   frame's work and the audio workers beside them. The host's scheduler
+//!   spreads them over those cores, ignoring the title's masks. Every other
 //!   thread runs on all the processors the process was started with, so
 //!   that compiles and writes do not take processors from the title's
 //!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
+//!   writers and watchers, storage workers, and the host libraries'
+//!   threads (the host D3D12's, the card driver's, the
 //!   host's thread pool). The process itself is not bound: a thread's mask
 //!   must lie inside its process's. A new thread starts with its process's
 //!   mask, not its creator's (on Windows; Wine's server does the same), so
@@ -40,6 +40,7 @@
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
+//! - `primary`: like `fast`, with one allowed hardware thread per selected core.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -50,11 +51,19 @@
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
+//!
+//! `LARP_AUDIO_CORES` defaults to `fast` (follow the frame pool). `primary`
+//! avoids SMT siblings for audio alone and `all` leaves layer audio workers unbound.
+//! With `LARP_CORES=title`, title audio threads keep their translated masks
+//! even when `LARP_AUDIO_CORES=primary` is set.
+//! `LARP_AUDIO_MMCSS=1` opts APU, DSP and time-critical title threads into
+//! Pro Audio. XMA decoders retain their separate `LARP_AUDIO_PRIORITY` policy.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -62,6 +71,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
+use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
 
 /// `GROUP_AFFINITY`.
 #[repr(C)]
@@ -205,18 +215,21 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
+fn fastest_mask(cores: &[(u8, u64)]) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    Some(cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1))
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better() -> Option<(u64, u64)> {
+fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    let fast = fastest_mask(cores)?;
     // (size, the processors under it) of each third-level cache over them.
     let caches: Vec<(u64, u64)> = described(CACHE)
         .unwrap_or_default()
@@ -235,6 +248,7 @@ fn better() -> Option<(u64, u64)> {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fast,
+    Primary,
     Title,
     Free,
 }
@@ -244,11 +258,12 @@ fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
+            Ok("primary") => Mode::Primary,
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!("thread placement: unknown LARP_CORES={other}, using fast (fast, primary, title or free)");
                 Mode::Fast
             }
         };
@@ -259,7 +274,7 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
+/// Reads the mode and, in fast or primary mode, which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
@@ -334,44 +349,95 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
     }
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
-fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+#[derive(Clone, Copy, Default)]
+struct Placement {
+    bound: Option<usize>,
+    primary: Option<usize>,
+    physical: usize,
 }
 
-fn chosen() -> Option<usize> {
+fn placement() -> Placement {
+    static CHOSEN: OnceLock<Placement> = OnceLock::new();
+    *CHOSEN.get_or_init(chosen)
+}
+
+fn bound_to() -> Option<usize> {
+    placement().bound
+}
+
+pub(crate) fn physical_fast_cores() -> usize {
+    physical_or_estimate(placement().physical, effective_frame_threads())
+}
+
+fn physical_or_estimate(physical: usize, logical: usize) -> usize {
+    // Without topology, assume two SMT siblings rather than oversizing the DSP pool.
+    if physical == 0 { (logical / 2).max(1) } else { physical }
+}
+
+fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mode: Mode) -> Placement {
+    // A process may have only the second sibling, or only a different L3 domain.
+    let mut frame = preferred & allowed;
+    if frame == 0 {
+        frame = fast & allowed;
+    }
+    if frame == 0 {
+        frame = allowed;
+    }
+    let primary = cores.iter().fold(0, |all, &(_, siblings)| {
+        let available = siblings & frame;
+        all | (available & available.wrapping_neg())
+    });
+    let restrict = |mask: u64| (mask != 0 && mask != allowed).then_some(mask as usize);
+    let bound = match mode {
+        Mode::Fast => restrict(frame),
+        Mode::Primary => restrict(primary).or_else(|| restrict(frame)),
+        Mode::Title | Mode::Free => None,
+    };
+    Placement {
+        bound,
+        primary: restrict(primary),
+        physical: primary.count_ones() as usize,
+    }
+}
+
+fn chosen() -> Placement {
+    let cores = classed_cores().unwrap_or_default();
+    if matches!(mode(), Mode::Title | Mode::Free) && !cores.is_empty() {
+        larp_gpu::list::set_stream_topology(cores.len(), 0);
+    }
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+        return Placement::default();
     }
-    let Some((better, fast)) = better() else {
+    let Some((better, fast)) = better(&cores) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
+        return Placement::default();
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let selected = select_cores(&cores, allowed as u64, better, fast, mode());
+    if matches!(mode(), Mode::Title | Mode::Free) {
+        return selected;
+    }
+    let physical = selected.physical;
+    let Some(wanted) = selected.bound else {
+        larp_gpu::list::set_stream_topology(physical, 0);
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
-        return None;
-    }
+        return selected;
+    };
     BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
-        bound = listed(wanted),
+        bound = listed(wanted as u64),
         free = listed(allowed as u64),
         background = ?background_ecores_mask().map(|m| listed(m as u64)),
         "thread placement: selected title and background processors"
     );
-    Some(wanted as usize)
+    selected
 }
 
 /// Whose a bound thread is.
@@ -403,6 +469,147 @@ fn bind(thread: *mut c_void, side: Side) {
 
 fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AudioCores {
+    Fast,
+    Primary,
+    All,
+}
+
+impl AudioCores {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("primary") => Self::Primary,
+            Some("all") => Self::All,
+            _ => Self::Fast,
+        }
+    }
+
+    fn get() -> Self {
+        static POLICY: OnceLock<AudioCores> = OnceLock::new();
+        *POLICY.get_or_init(|| Self::parse(std::env::var("LARP_AUDIO_CORES").ok().as_deref()))
+    }
+
+    fn mask(self, selected: Placement) -> Option<usize> {
+        match self {
+            Self::Fast => selected.bound,
+            Self::Primary => selected.primary.or(selected.bound),
+            Self::All => None,
+        }
+    }
+
+    fn overrides_title(self, mode: Mode) -> bool {
+        self == Self::Primary && mode != Mode::Title
+    }
+}
+
+fn bind_audio(thread: *mut c_void, policy: AudioCores) {
+    if let Some(mask) = policy.mask(placement()) {
+        // SAFETY: a host thread handle and a subset of the process mask.
+        if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
+            tracing::debug!("audio: host declined thread affinity");
+        }
+    }
+}
+
+fn disable_thread_power_throttling(thread: *mut c_void) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let keep = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the host borrows the thread handle and the typed state only for this call.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32) != 0
+    }
+}
+
+// The task handle must be reverted by the thread that registered it. Keeping
+// the raw pointer in the guard makes it neither Send nor Sync.
+pub(crate) struct ProAudio {
+    handle: *mut c_void,
+    revert: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+impl Drop for ProAudio {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns one successful registration on this thread.
+        unsafe { (self.revert)(self.handle) };
+    }
+}
+
+#[cfg(windows)]
+fn register_pro_audio() -> Option<ProAudio> {
+    type Set = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+    type Revert = unsafe extern "system" fn(*mut c_void) -> i32;
+    // Resolve both exports before acquiring anything. The host caches the DLL.
+    static AVRT: OnceLock<Option<(Set, Revert)>> = OnceLock::new();
+    let &(set, revert) = AVRT.get_or_init(|| {
+        let set = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")?;
+        let revert = crate::host::function("avrt.dll", "AvRevertMmThreadCharacteristics")?;
+        // SAFETY: these are the documented signatures of the System32 exports.
+        Some(unsafe {
+            (std::mem::transmute::<usize, Set>(set), std::mem::transmute::<usize, Revert>(revert))
+        })
+    }).as_ref()?;
+    let mut index = 0;
+    // SAFETY: NUL-terminated task name and a writable task index.
+    let handle = unsafe { set(windows_sys::w!("Pro Audio"), &mut index) };
+    if handle.is_null() {
+        None
+    } else {
+        Some(ProAudio { handle, revert })
+    }
+}
+
+#[cfg(not(windows))]
+fn register_pro_audio() -> Option<ProAudio> {
+    None
+}
+
+// Keep real-time MMCSS scheduling opt-in on hybrid and small CPUs, where
+// boosting more workers can starve the threads they depend on.
+pub(crate) fn audio_mmcss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
+}
+
+/// Keep the returned guard for the whole worker loop. XMA can opt out of
+/// priority changes while keeping the console float mode and affinity.
+#[must_use]
+pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: bool) -> Option<ProAudio> {
+    console_float_mode();
+    let thread = current_thread();
+    bind_audio(thread, AudioCores::get());
+    let priority = priority?;
+    let high_qos = disable_thread_power_throttling(thread);
+    // SAFETY: the pseudo-handle refers to this worker.
+    let raised = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) != 0 };
+    let guard = if mmcss { register_pro_audio() } else { None };
+    tracing::info!(role, priority, raised, high_qos, mmcss = guard.is_some(), "audio: worker scheduling");
+    guard
+}
+
+thread_local! {
+    static TITLE_ATTEMPTED: Cell<bool> = const { Cell::new(false) };
+    static TITLE_AUDIO: Cell<Option<ProAudio>> = const { Cell::new(None) };
+}
+
+fn ensure_title_audio(priority: i32, register: impl FnOnce() -> Option<ProAudio>) {
+    // GetThreadPriority returns i32::MAX on error. Never promote that case,
+    // or retry a refused registration on subsequent priority requests.
+    if priority == THREAD_PRIORITY_TIME_CRITICAL && !TITLE_ATTEMPTED.replace(true) {
+        let guard = register();
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| tracing::info!(mmcss = guard.is_some(), "audio: title Pro Audio registration"));
+        TITLE_AUDIO.set(guard);
+    }
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
@@ -461,7 +668,19 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     // thread alone.
     let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
     console_float_mode();
-    start(parameter)
+    // The title sets audio priority on suspended threads before ResumeThread.
+    // MMCSS is caller-only. Read our own priority here, avoiding stale thread
+    // IDs, a cross-thread handshake and checks in the packet or sleep paths.
+    if audio_mmcss() {
+        // SAFETY: the pseudo-handle refers to this newly started thread.
+        let priority = unsafe { windows_sys::Win32::System::Threading::GetThreadPriority(current_thread()) };
+        ensure_title_audio(priority, register_pro_audio);
+    }
+    let result = start(parameter);
+    if TITLE_ATTEMPTED.get() {
+        drop(TITLE_AUDIO.take());
+    }
+    result
 }
 
 /// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
@@ -503,7 +722,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+    let (start, parameter, wrapped) = if !start.is_null() {
         // SAFETY: the title passes a thread start routine with this signature.
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
         let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
@@ -660,6 +879,15 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Effective logical processor count available to title and frame threads
+/// (the bound P-core / L3-domain pool when fast or primary mode binds, else total
+/// logical processors).
+pub fn effective_frame_threads() -> usize {
+    bound_to()
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
 /// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
 /// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
@@ -676,9 +904,7 @@ fn title_priority_max() -> Option<i32> {
                 return Some(v.clamp(-2, 15));
             }
         }
-        let logical = bound_to()
-            .map(|m| m.count_ones() as usize)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+        let logical = effective_frame_threads();
         if logical <= 12 {
             tracing::info!(
                 max_priority = 1,
@@ -692,12 +918,81 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
+fn priority_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|s| {
+        let s = s.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Opt-in pending timing on this runtime. Adapted from ka1qux/clancy-larp
+/// 9be9ccf (GPL-3.0-or-later). Here list resets can be replayed by helpers,
+/// so the runner scopes the boost to the title's actual render phases.
+pub fn recording_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+}
+
+/// Preserve the title's priority cap and any priority change during a phase.
+/// In particular, a serial phase can run on a thread with other duties.
+pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    if !recording_priority_enabled() {
+        return record();
+    }
+    // SAFETY: the pseudo-handle is used synchronously on the calling thread.
+    let thread = unsafe { GetCurrentThread() };
+    record_at_priority(
+        title_priority_max(),
+        || unsafe { GetThreadPriority(thread) },
+        |priority| unsafe { SetThreadPriority(thread, priority) != 0 },
+        record,
+    )
+}
+
+fn record_at_priority<T>(
+    cap: Option<i32>,
+    get: impl Fn() -> i32,
+    set: impl Fn(i32) -> bool,
+    record: impl FnOnce() -> T,
+) -> T {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    let target = cap.map_or(THREAD_PRIORITY_HIGHEST, |max| max.min(THREAD_PRIORITY_HIGHEST));
+    let before = get();
+    // GetThreadPriority returns i32::MAX on failure, which also skips the raise.
+    if before >= target || !set(target) {
+        return record();
+    }
+    struct Restore<F: Fn()>(F);
+    impl<F: Fn()> Drop for Restore<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _restore = Restore(|| {
+        if get() == target && !set(before) {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| tracing::warn!("thread placement: could not restore priority after recording"));
+        }
+    });
+    record()
+}
+
 /// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
 /// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
 /// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
 /// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    set_thread_priority(thread, priority, audio_mmcss(), register_pro_audio)
+}
+
+fn set_thread_priority(
+    thread: *mut c_void,
+    priority: i32,
+    mmcss: bool,
+    register: impl FnOnce() -> Option<ProAudio>,
+) -> i32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId};
     let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
         priority
     } else {
@@ -706,7 +1001,39 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             _ => priority,
         }
     };
-    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
+    let result = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
+    if result == 0 {
+        return result;
+    }
+    if priority == THREAD_PRIORITY_TIME_CRITICAL {
+        let eco_qos_disabled = disable_thread_power_throttling(thread);
+        if AudioCores::get().overrides_title(mode()) {
+            bind_audio(thread, AudioCores::Primary);
+        }
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::info!(eco_qos_disabled, mmcss_opt_in = mmcss, "audio: time-critical title thread")
+        });
+    }
+    // Remote raises after title_start and remote lowerings cannot register or
+    // revert MMCSS; both operations must run on the target thread itself.
+    // SAFETY: the host accepted this handle. A failed ID query returns zero.
+    if mmcss && unsafe { GetThreadId(thread) == GetCurrentThreadId() } {
+        if priority < THREAD_PRIORITY_TIME_CRITICAL {
+            if TITLE_ATTEMPTED.replace(false) {
+                if let Some(guard) = TITLE_AUDIO.take() {
+                    drop(guard);
+                    // Re-apply the lowered priority in case MMCSS revert restored TIME_CRITICAL.
+                    let _ = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
+                        thread, clamped,
+                    );
+                }
+            }
+        } else {
+            ensure_title_audio(priority, register);
+        }
+    }
+    result
 }
 
 /// Keeps Windows wake boosts active when the title tries to disable them.
@@ -743,8 +1070,267 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+pub(crate) mod tests {
+    use super::{AudioCores, CONSOLE_PROCESSORS, Mode, fastest_mask, largest_cache_mask, select_cores};
+
+    pub(crate) fn frame_counts(physical: usize, smt: bool, efficiency: usize) -> (usize, usize) {
+        let width = if smt { 2 } else { 1 };
+        let mut cores = (0..physical)
+            .map(|i| (1, ((1u64 << width) - 1) << (width * i)))
+            .collect::<Vec<_>>();
+        cores.extend((0..efficiency).map(|i| (0, 1 << (width * physical + i))));
+        let allowed = (1 << (width * physical + efficiency)) - 1;
+        let fast = fastest_mask(&cores).unwrap();
+        let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+        (selected.bound.unwrap_or(allowed as usize).count_ones() as usize, selected.physical)
+    }
+
+    #[test]
+    fn audio_cores_mode_parsing_defaults_to_fast() {
+        for value in [None, Some("fast"), Some("invalid")] {
+            assert_eq!(AudioCores::parse(value), AudioCores::Fast);
+        }
+        assert_eq!(AudioCores::parse(Some(" primary ")), AudioCores::Primary);
+        assert_eq!(AudioCores::parse(Some("all")), AudioCores::All);
+    }
+
+    #[test]
+    fn unknown_topology_estimates_smt_without_overriding_known_core_counts() {
+        assert_eq!(super::physical_or_estimate(0, 16), 8);
+        assert_eq!(super::physical_or_estimate(0, 1), 1);
+        assert_eq!(super::physical_or_estimate(0, 0), 1);
+        assert_eq!(super::physical_or_estimate(16, 16), 16);
+    }
+
+    #[test]
+    fn primary_audio_preserves_translated_title_masks() {
+        assert!(!AudioCores::Primary.overrides_title(Mode::Title));
+        assert!(AudioCores::Primary.overrides_title(Mode::Fast));
+        assert!(!AudioCores::All.overrides_title(Mode::Fast));
+    }
+
+    #[test]
+    fn primary_mask_extracts_one_logical_cpu_per_physical_fast_core() {
+        let uniform: Vec<_> = (0..8).map(|i| (1, 3u64 << (2 * i))).collect();
+        let mut hybrid = uniform[..6].to_vec();
+        hybrid.extend((12..20).map(|i| (0, 1 << i)));
+        let plain: Vec<_> = (0..8).map(|i| (0, 1 << i)).collect();
+        for (cores, allowed, fast, primary, physical) in [
+            (&uniform, 0xffff, None, Some(0x5555), 8),
+            (&hybrid, 0xfffff, Some(0x0fff), Some(0x0555), 6),
+            (&plain, 0xff, None, None, 8),
+            (&uniform, 0x0002, None, None, 1),
+            (&uniform, 0x000e, None, Some(0x0006), 2),
+            (&hybrid, 0xff002, Some(2), Some(2), 1),
+        ] {
+            let mask = fastest_mask(cores).unwrap();
+            let selected = select_cores(cores, allowed, mask, mask, Mode::Fast);
+            assert_eq!(selected.physical, physical);
+            assert_eq!(AudioCores::Fast.mask(selected), fast);
+            assert_eq!(AudioCores::Primary.mask(selected), primary);
+            assert_eq!(AudioCores::All.mask(selected), None);
+            let global = select_cores(cores, allowed, mask, mask, Mode::Primary);
+            assert_eq!(global.bound, primary);
+            assert_eq!(AudioCores::Fast.mask(global), primary);
+            assert_eq!(AudioCores::All.mask(global), None);
+        }
+        assert_eq!(AudioCores::Primary.mask(Default::default()), None);
+    }
+
+    #[test]
+    fn title_audio_registers_once_and_reverts_only_successful_registrations() {
+        use super::{ProAudio, TITLE_AUDIO, ensure_title_audio};
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static REVERTS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn revert(_: *mut c_void) -> i32 {
+            REVERTS.fetch_add(1, Relaxed);
+            1
+        }
+        for success in [false, true] {
+            std::thread::spawn(move || {
+                for priority in [2, i32::MAX] {
+                    ensure_title_audio(priority, || panic!("unexpected registration"));
+                }
+                let mut attempts = 0;
+                for _ in 0..3 {
+                    ensure_title_audio(15, || {
+                        attempts += 1;
+                        success.then(|| ProAudio { handle: std::ptr::dangling_mut(), revert })
+                    });
+                }
+                assert_eq!(attempts, 1);
+                assert_eq!(REVERTS.load(Relaxed), 0);
+                drop(TITLE_AUDIO.take());
+            }).join().unwrap();
+            assert_eq!(REVERTS.load(Relaxed), usize::from(success));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn title_audio_mmcss_reverts_on_self_demotion_and_can_register_again() {
+        use super::{ProAudio, THREAD_PRIORITY_TIME_CRITICAL, TITLE_ATTEMPTED, current_thread, set_thread_priority};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        static REVERTS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn revert(_: *mut std::ffi::c_void) -> i32 {
+            REVERTS.fetch_add(1, Relaxed);
+            1
+        }
+
+        // Use real Windows priority changes on a disposable thread. Only the
+        // AVRT calls are simulated so the test also runs without the service.
+        std::thread::spawn(|| {
+            let thread = current_thread();
+            let set = |priority, enabled| {
+                set_thread_priority(thread, priority, enabled, || {
+                    assert!(enabled);
+                    assert_eq!(priority, THREAD_PRIORITY_TIME_CRITICAL);
+                    Some(ProAudio { handle: std::ptr::dangling_mut(), revert })
+                })
+            };
+            for (enabled, before) in [(false, 0), (true, 0), (true, 1)] {
+                assert_ne!(set(THREAD_PRIORITY_TIME_CRITICAL, enabled), 0);
+                assert_eq!(TITLE_ATTEMPTED.get(), enabled);
+                assert_eq!(REVERTS.load(Relaxed), before);
+                assert_ne!(set(0, enabled), 0);
+                assert!(!TITLE_ATTEMPTED.get());
+                assert_eq!(REVERTS.load(Relaxed), before + usize::from(enabled));
+            }
+        }).join().unwrap();
+        assert_eq!(REVERTS.load(Relaxed), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn suspended_title_audio_registers_on_the_target_before_its_first_instruction() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{GetExitCodeThread, ResumeThread, WaitForSingleObject};
+
+        extern "system" fn entry(_: *mut std::ffi::c_void) -> u32 {
+            u32::from(super::TITLE_ATTEMPTED.get())
+        }
+
+        // Each process reads the opt-in once. Exercise all settings without
+        // changing the environment under other tests.
+        let Ok(expected) = std::env::var("VODKA_TEST_AUDIO_MMCSS") else {
+            for value in [None, Some("0"), Some("1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()])
+                    .env("VODKA_TEST_AUDIO_MMCSS", value.unwrap_or("0"))
+                    .env_remove("LARP_AUDIO_MMCSS");
+                if let Some(value) = value {
+                    child.env("LARP_AUDIO_MMCSS", value);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        for priority in [0, super::THREAD_PRIORITY_TIME_CRITICAL] {
+            let thread = super::CreateThread(
+                null(), 0, entry as *const _, null_mut(), super::CREATE_SUSPENDED, null_mut(),
+            );
+            assert!(!thread.is_null());
+            let set = super::SetThreadPriority(thread, priority);
+            let mut attempted = 0;
+            // SAFETY: this test owns the handle. The entry uses no borrowed data
+            // and returns whether it attempted MMCSS, independent of OS support.
+            let (resumed, wait, read) = unsafe {
+                let resumed = ResumeThread(thread);
+                let wait = WaitForSingleObject(thread, 5000);
+                let read = GetExitCodeThread(thread, &mut attempted);
+                CloseHandle(thread);
+                (resumed, wait, read)
+            };
+            assert_ne!(set, 0);
+            assert_eq!(resumed, 1);
+            assert_eq!(wait, WAIT_OBJECT_0);
+            assert_ne!(read, 0);
+            assert_eq!(attempted, u32::from(expected == "1" && priority == super::THREAD_PRIORITY_TIME_CRITICAL));
+            assert!(!super::TITLE_ATTEMPTED.get());
+        }
+    }
+
+    #[test]
+    fn recording_priority_and_audio_mmcss_require_explicit_opt_in() {
+        for value in [None, Some("0"), Some("off"), Some("false"), Some("other")] {
+            assert!(!super::priority_opt_in(value));
+        }
+        for value in [" 1 ", "ON", "true"] {
+            assert!(super::priority_opt_in(Some(value)));
+        }
+    }
+
+    #[test]
+    fn recording_priority_respects_title_cap_and_restores_after_nested_phases() {
+        use std::cell::Cell;
+        for (cap, expected) in [(None, 2), (Some(15), 2), (Some(1), 1), (Some(0), 0), (Some(-2), -2)] {
+            let priority = Cell::new(-2);
+            let writes = Cell::new(0);
+            let get = || priority.get();
+            let set = |p| {
+                priority.set(p);
+                writes.set(writes.get() + 1);
+                true
+            };
+            let result = super::record_at_priority(cap, get, set, || {
+                assert_eq!(get(), expected);
+                let nested = super::record_at_priority(cap, get, set, get);
+                assert_eq!(get(), expected);
+                nested
+            });
+            assert_eq!(result, expected);
+            assert_eq!(get(), -2);
+            assert_eq!(writes.get(), if expected == -2 { 0 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn recording_priority_leaves_higher_priorities_and_failed_calls_alone() {
+        for existing in [2, 15, i32::MAX] {
+            let result = super::record_at_priority(None, || existing, |_| panic!("unexpected write"), || 42);
+            assert_eq!(result, 42);
+        }
+        let result = super::record_at_priority(
+            None,
+            || 0,
+            |p| {
+                assert_eq!(p, 2);
+                false
+            },
+            || 42,
+        );
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn recording_priority_preserves_a_change_during_the_phase() {
+        use std::cell::Cell;
+        for changed in [-1, 1, 15, i32::MAX] {
+            let priority = Cell::new(0);
+            super::record_at_priority(
+                None,
+                || priority.get(),
+                |p| {
+                    priority.set(p);
+                    true
+                },
+                || {
+                    assert_eq!(priority.get(), 2);
+                    priority.set(changed);
+                },
+            );
+            assert_eq!(priority.get(), changed);
+        }
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {

@@ -354,7 +354,11 @@ void comp_main()
                 }
                 site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                 site1_t = site1_q.CommittedRayT();
-                site1_front = site1_q.CommittedTriangleFrontFace();
+                [branch]
+                if (site1_hit)
+                {
+                    site1_front = site1_q.CommittedTriangleFrontFace();
+                }
             }
             // v28 (committed triangle), v25 (t), v18 (hit kind, its value at E on a miss), v33 (count: 0).
             _288 = _287;

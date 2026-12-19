@@ -1,4 +1,4 @@
-//! Check the runtime's CPU baseline before executing it, including PC Setup's
+//! Check the runtime's CPU baseline before executing it, including System's
 //! automatic profile query. Custom builds may target a different baseline.
 use std::io::{self, Read};
 use std::path::Path;

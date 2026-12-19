@@ -101,10 +101,7 @@ pub(super) fn forced() -> bool {
 /// Runs `f` with lowerings on this thread in mode `m` (verify's second,
 /// exact lowering).
 pub(super) fn with_mode<R>(m: MeshExact, f: impl FnOnce() -> R) -> R {
-    let was = FORCE.replace(Some(m));
-    let r = f();
-    FORCE.set(was);
-    r
+    crate::with_translation_setting(&FORCE, Some(m), f)
 }
 
 /// Where the counts are and where the call goes.

@@ -11,7 +11,7 @@ export function esc(value: unknown): string {
   })[ch]!)
 }
 
-type SwitchKind = 'option' | 'kb-bool' | 'title-switch' | 'autoscroll' | 'mod'
+type SwitchKind = 'option' | 'kb-bool' | 'title-switch' | 'autoscroll' | 'mod' | 'launcher'
 
 export function renderSwitch(kind: SwitchKind, key: string, label: string, checked: boolean, disabled = false): string {
   const id = kind === 'title-switch' ? 'setting' : kind

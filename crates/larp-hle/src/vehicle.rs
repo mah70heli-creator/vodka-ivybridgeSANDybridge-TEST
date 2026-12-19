@@ -304,7 +304,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, heading, pitch)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::abort_lost_return("ac_returned");
     };
     // SAFETY: `after_stub`'s return slot.
     unsafe { *slot = ret };

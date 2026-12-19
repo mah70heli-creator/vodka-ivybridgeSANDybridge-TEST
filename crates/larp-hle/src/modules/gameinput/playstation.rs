@@ -852,6 +852,17 @@ fn apply_split_click(state: &mut PadState, create_held: bool) {
     state.buttons |= MENU;
 }
 
+/// A stick byte (0 to 255, the hardware's centre 128) as -1 to 1 with the
+/// centre exactly 0: 128 steps below it, 127 above. Centred on 127.5
+/// instead, a stick at rest read +1/255 on every axis. Not a calibration
+/// and no dead zone: the ends still reach -1 and 1, and the gameplay
+/// response (`super::sticks`) is unchanged. Adapted from recompdev/tequila
+/// v0.3.0 (49973e7, GPL-3.0).
+fn stick_axis(v: u8) -> f32 {
+    let from_centre = f32::from(v) - 128.0;
+    (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -869,7 +880,7 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     }
     let bytes = &report[buttons..buttons + 3];
     // 0 to 255 with 128 centred; down is positive on the pad, up here.
-    let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
+    let axis = stick_axis;
     Some(PadState {
         buttons: BUTTONS
             .iter()
@@ -2192,7 +2203,7 @@ mod tests {
             (pad.left_x, pad.left_y, pad.left_trigger),
             (-1.0, -1.0, 1.0)
         );
-        assert!(pad.right_x.abs() < 0.01 && pad.right_y.abs() < 0.01);
+        assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
     }
 
     #[test]
@@ -2225,8 +2236,69 @@ mod tests {
         assert!((pad.left_trigger - 0.5).abs() < 0.01);
     }
 
+    #[test]
+    fn a_centred_stick_reads_exactly_zero_and_the_ends_reach_one() {
+        assert_eq!(stick_axis(128), 0.0);
+        assert_eq!((stick_axis(0), stick_axis(255)), (-1.0, 1.0));
+        assert_eq!((stick_axis(64), stick_axis(192)), (-0.5, 64.0 / 127.0));
+        assert_eq!((stick_axis(127), stick_axis(129)), (-1.0 / 128.0, 1.0 / 127.0));
+        // Every byte: inside the range, the exact step from the centre on
+        // its side, strictly rising, and of the sign of its side.
+        for v in 0..=255u8 {
+            let a = stick_axis(v);
+            assert!((-1.0..=1.0).contains(&a), "{v}");
+            let expected = (f32::from(v) - 128.0) / if v < 128 { 128.0 } else { 127.0 };
+            assert_eq!(a, expected, "{v}");
+            assert_eq!(a < 0.0, v < 128, "{v}");
+            assert_eq!(a > 0.0, v > 128, "{v}");
+            if v < 255 {
+                assert!(a < stick_axis(v + 1), "{v}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_stick_byte_reads_the_same_on_both_sticks_and_transports() {
+        // Y is inverted (down on the pad is positive); X is not. Each
+        // report form carries the sticks at its own offset.
+        for v in 0..=255u8 {
+            let a = stick_axis(v);
+            let mut usb = vec![0u8; 64];
+            usb[0] = 0x01;
+            usb[1..5].copy_from_slice(&[v, v, v, v]);
+            let mut bt_full = vec![0u8; 78];
+            bt_full[0] = 0x31;
+            bt_full[2..6].copy_from_slice(&[v, v, v, v]);
+            let mut bt_short = vec![0u8; 10];
+            bt_short[0] = 0x01;
+            bt_short[1..5].copy_from_slice(&[v, v, v, v]);
+            let mut ds4_bt = vec![0u8; 547];
+            ds4_bt[0] = 0x11;
+            ds4_bt[3..7].copy_from_slice(&[v, v, v, v]);
+            let pads = [
+                parse(Sony::DualSense, &usb, false),
+                parse(Sony::DualSense, &bt_full, true),
+                parse(Sony::DualSense, &bt_short, true),
+                parse(Sony::DualShock4, &usb, false),
+                parse(Sony::DualShock4, &bt_short, true),
+                parse(Sony::DualShock4, &ds4_bt, true),
+            ];
+            for pad in pads {
+                let pad = pad.unwrap();
+                assert_eq!((pad.left_x, pad.right_x), (a, a), "{v}");
+                assert_eq!((pad.left_y, pad.right_y), (-a, -a), "{v}");
+            }
+        }
+        // Both sticks independently: left at rest, right at its ends.
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        usb[1..5].copy_from_slice(&[128, 128, 0, 255]);
+        let pad = parse(Sony::DualSense, &usb, false).unwrap();
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (0.0, 0.0, -1.0, -1.0));
+    }
+
     // Ported from VIscosity's hid.rs tests (commit d8db7a0), adapted to
-    // this reader: sticks centre at 127.5 here, so 128 reads as nearly 0.
+    // this reader: sticks centre at 128 here, which reads as exactly 0.
 
     /// A DualSense USB report: sticks, triggers, counter, three button
     /// bytes, the rest zero.
@@ -2240,7 +2312,7 @@ mod tests {
     }
 
     fn at_rest(v: f32) -> bool {
-        v.abs() < 0.01
+        v == 0.0
     }
 
     #[test]

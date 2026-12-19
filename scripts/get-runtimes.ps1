@@ -4,8 +4,9 @@ Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
 Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
-Runtimes to install. Defaults to D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
-Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
+Runtimes to install as an array or comma-separated list.
+Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
+Use DLSSRR, DLSSLATEWARP, and DLSSINT8 to install the optional DLSS runtimes.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
 .EXAMPLE
@@ -15,8 +16,11 @@ Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$Destination = (Join-Path $PSScriptRoot '..'),
-    [ValidateSet('D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3')]
+    [string]$Destination,
+    [ArgumentCompleter({
+        param($command, $parameter, $word)
+        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
+    })]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
 )
@@ -66,6 +70,15 @@ $runtimes = @{
         Base = "$dlss/lib/Windows_x86_64/rel"
         Files = @(
             (New-RuntimeFile 'nvngx_dlssd.dll' 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee')
+        )
+    }
+    DLSSLATEWARP = @{
+        Label = 'NVIDIA Reflex 2 Frame Warp 310.7'
+        Folder = 'dlss'
+        Signer = 'NVIDIA Corporation'
+        Base = 'https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7'
+        Files = @(
+            (New-RuntimeFile 'nvngx_latewarp.dll' '4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2')
         )
     }
     DLSSINT8 = @{
@@ -153,7 +166,16 @@ function Get-VerificationError {
     param([string]$Path, [string]$Sha256, [string]$Signer)
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'file is missing' }
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+    # Windows PowerShell can lose Get-FileHash when PowerShell 7 modules take precedence.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
     if ($actual -ne $Sha256) { return "SHA-256 is $actual, expected $Sha256" }
     if ($Signer -and [IO.Path]::GetExtension($Path) -eq '.dll') {
         $signature = Get-AuthenticodeSignature -LiteralPath $Path
@@ -175,14 +197,36 @@ function Save-UpstreamFile {
     }
 }
 
+# Adapted from NotAkshaltz's #1439 for #1434. Native -File passes comma lists
+# as one string. Validate the entire selection before checking any files.
+$selected = @()
+if (-not $Components.Count) { throw 'Specify at least one component.' }
+foreach ($token in ($Components -split ',')) {
+    $name = $token.Trim()
+    if (-not $name) { throw 'Empty component name in -Components.' }
+    if (-not $runtimes.ContainsKey($name)) {
+        throw "Unknown component '$name'. Choose from: $(($runtimes.Keys | Sort-Object) -join ', ')."
+    }
+    if ($selected -notcontains $name) { $selected += $name }
+}
+
+if (-not $PSBoundParameters.ContainsKey('Destination')) {
+    $Destination = Join-Path $PSScriptRoot '..'
+} elseif ([string]::IsNullOrWhiteSpace($Destination)) {
+    throw 'Specify a non-empty destination or omit -Destination to use the package directory.'
+}
 $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 # PATH can hold more than one curl.exe (Windows' own and Git's): take the first.
 $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $previousTls = [Net.ServicePointManager]::SecurityProtocol
 try {
     [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # Use this host's Authenticode cmdlet even when PSModulePath lists PowerShell 7 first.
+        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    foreach ($component in ($Components | Select-Object -Unique)) {
+    foreach ($component in $selected) {
         $runtime = $runtimes[$component]
         $folder = if ($runtime.Folder) { Join-Path $Destination $runtime.Folder } else { $Destination }
         $missing = @($runtime.Files | Where-Object {

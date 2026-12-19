@@ -1,0 +1,87 @@
+.guided-setup.onboarding-card {
+  max-width: none;
+  container-type: inline-size;
+}
+
+.guided-setup .setup-step {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 12px;
+  padding-block: 14px;
+}
+
+.guided-setup .step-copy {
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.guided-setup .step-copy small {
+  font-family: var(--font-sans);
+  color: var(--fg-muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+html[dir="rtl"] .guided-setup .setup-step.done .step-copy small {
+  direction: rtl;
+  text-align: start;
+}
+
+#setup-shader-recovery { display: grid; gap: 4px; }
+.guided-setup .step-copy .bad { color: var(--danger); }
+.guided-setup .later strong { color: var(--fg-muted); }
+.guided-setup .now strong { color: var(--accent); }
+.guided-setup .step-num svg { width: 16px; height: 16px; }
+.guided-setup .select-native { max-width: 100%; }
+
+.setup-actions,
+.setting-control-cell.shortcut-actions,
+.setup-pc-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-actions { justify-content: flex-end; max-width: 270px; }
+.setting-control-cell.shortcut-actions .btn { max-width: 100%; height: auto; min-height: 32px; white-space: normal; }
+.setup-pc-note {
+  gap: 12px;
+  color: var(--fg-muted);
+  background: var(--raise);
+  border-radius: var(--r);
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.setup-pc-note > span { flex: 1 1 160px; overflow-wrap: anywhere; }
+.setup-pc-note > svg { width: 18px; height: 18px; }
+
+@container (max-width: 520px) {
+  .guided-setup .setup-step { grid-template-columns: 28px minmax(0, 1fr); gap: 8px 12px; }
+  .setup-actions { grid-column: 2; justify-content: flex-start; max-width: none; }
+}
+
+.runner-setup {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  padding-block: 12px;
+  border-block-start: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.runner-setup summary, .runner-pins summary {
+  cursor: pointer;
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.runner-setup .runtime-actions { flex-wrap: wrap; }
+.runner-setup .path-input-group { min-width: 0; }
+.runner-setup .bad { color: var(--danger); white-space: pre-wrap; }
+.runner-setup .setting-row { padding-block: 6px; }
+.runner-pins { padding-block: 12px; }
+
+.runner-setup #runner-result:empty { margin-block: -5px; }
+.import-review { margin: auto; max-width: 540px; padding: 32px; overflow-wrap: anywhere; }
+.import-review p { margin-block: 14px; }

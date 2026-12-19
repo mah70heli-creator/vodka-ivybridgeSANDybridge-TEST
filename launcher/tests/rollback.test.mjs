@@ -1,36 +1,34 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 
 // Run the actual event handlers without booting Tauri, making network calls,
 // opening native dialogs, or starting a process. Replace only their host APIs.
-const src = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
-  'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites']
-const handlers = src.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+const names = ['drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'updateBusy', 'showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
+  'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites', 'saveConfig', 'reportSaveFailure']
+const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(ts.transpileModule(handlers.map(node => node.getText(src)).join('\n'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText, { filename: 'main.ts:updater' })
+const script = new Script(launcherScript("const laterKey = 'vodka.updateLater'\n" + handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:updater' })
 const releases = [{ latestVersion: '0.6.2', assetSize: 123 }, { latestVersion: '0.5.5' }]
 const core = 'F:\\fixture\\vodka.exe'
 
-function fixture() {
+function fixture(renderMenu = false) {
   const requests = [], notices = []
   const regions = Array.from({ length: 5 }, () => ({ inert: false }))
   const state = {
     modsBusy: false, setupBusy: null, updateRevision: 0, capturingBind: null, regions,
-    pathFields: [], cacheEdit: undefined, el: () => null,
+    pathFields: [], cacheEdit: undefined, el: () => null, esc: String, backendText: String,
     starting: false, process: undefined, runtimeBusy: false, updateInstalling: false, updateChecking: false,
     config: { paths: { larpExe: core } }, notices, requests, icons: { chevron: '' },
     t: (text, arg) => text.replace('{0}', arg), tx: text => text, formatBytes: String,
     setNotice: error => notices.push(String(error)),
-    updateChrome() {}, drawUpdateUi() {}, colorSaveTimer: undefined, bindingsSaveTimer: undefined,
+    updateChrome() {}, boot: {}, updateInfo: null, colorSaveTimer: undefined, bindingsSaveTimer: undefined,
     settingFlushTimer: undefined, configQueue: Promise.resolve(), settingsQueue: Promise.resolve(),
     bindingsQueue: Promise.resolve(), lastSaveFailure: null, flushSettingWrites() {},
+    structuredClone, savingCount: 0, updateSyncPill() {},
     invoke(command, args) {
       const request = Promise.withResolvers()
       requests.push({ command, args, ...request })
@@ -39,7 +37,7 @@ function fixture() {
     app: { append(dialog) { state.dialog = dialog } },
     Option: class { constructor(text, value) { this.text = text; this.value = value } },
     document: {
-      querySelector: () => state.dialog,
+      querySelector: key => key === '#app' ? state.app : state.dialog,
       querySelectorAll: () => regions,
       createElement(tag) {
         assert.equal(tag, 'dialog')
@@ -67,6 +65,7 @@ function fixture() {
     },
   }
   script.runInNewContext(state)
+  if (!renderMenu) state.drawUpdateUi = () => {}
   return state
 }
 
@@ -192,6 +191,30 @@ test('user close stays available until files are being installed and returns on 
   assert.equal(s.updateLocksClose(), false)
 })
 
+test('a failed runner save cannot redirect a later update or unrelated write', async () => {
+  const s = fixture()
+  const other = 'F:/other/vodka.exe'
+  const editing = s.changePath('larpExe', other)
+  s.requests[0].resolve()
+  await tick()
+  assert.equal(s.requests[1].command, 'save_config')
+  assert.equal(s.requests[1].args.config.paths.larpExe, other)
+  assert.equal(s.config.paths.larpExe, core)
+  const unrelated = s.saveConfig()
+  s.requests[1].reject('fixture write failure')
+  assert.equal(await editing, false)
+  await tick()
+  assert.equal(s.requests[2].args.config.paths.larpExe, core)
+  s.requests[2].resolve()
+  await unrelated
+  const update = s.installUpdate()
+  await tick()
+  assert.equal(s.requests[3].command, 'install_update')
+  assert.equal(s.requests[3].args.larpExe, core)
+  s.requests[3].resolve({})
+  await update
+})
+
 test('rollback drains nested writes and ignores late path validation and stale picker replies', async () => {
   const s = fixture(), picker = Promise.withResolvers(), pendingConfig = Promise.withResolvers()
   s.open = () => picker.promise
@@ -220,4 +243,95 @@ test('rollback drains nested writes and ignores late path validation and stale p
   await choosing
   assert.equal(s.requests.length, 2)
   assert.equal(s.config.paths.larpExe, core)
+})
+
+test('forward review guards double clicks, held keys, concurrent work and repeated approval', async () => {
+  const s = fixture()
+  s.updateInfo = { latestVersion: '0.7.2', updateAvailable: true, notes: '## Changes\n- Fix a display issue' }
+  assert.equal(s.releaseSummary(s.updateInfo), 'Fix a display issue')
+  for (const lock of ['starting', 'runtimeBusy', 'modsBusy', 'setupBusy', 'updateInstalling', 'updateChecking']) {
+    s[lock] = true
+    s.showUpdate()
+    assert.equal(s.dialog, undefined, lock)
+    s[lock] = false
+  }
+  s.showUpdate()
+  const dialog = s.dialog
+  assert.match(dialog.innerHTML, /Fix a display issue/)
+  assert.match(dialog.innerHTML, /settings, saves and shader cache are kept/)
+  assert.match(dialog.innerHTML, /will verify the download against the SHA-256 checksum/)
+  assert.doesNotMatch(dialog.innerHTML, /Verified with SHA-256/)
+  let repeats = 0
+  for (const key of ['Enter', ' ', 'Escape']) dialog.onkeydown({ key, repeat: true, preventDefault() { repeats++ } })
+  assert.equal(repeats, 2)
+  dialog.next.onclick({ detail: 2 })
+  assert.equal(dialog.open, true)
+  s.runtimeBusy = true
+  dialog.next.onclick({ detail: 1 })
+  assert.equal(s.requests.length, 0)
+  s.runtimeBusy = false
+  s.showUpdate()
+  const next = s.dialog.next
+  next.onclick({ detail: 0 })
+  next.onclick({ detail: 0 })
+  await tick()
+  assert.equal(s.requests.length, 1)
+  assert.equal(s.requests[0].command, 'install_update')
+  assert.equal(s.requests[0].args.version, null)
+  s.requests[0].resolve({})
+})
+
+test('manual checking keeps the trigger focusable, ignores duplicates and shows both versions', async () => {
+  const s = fixture(true)
+  const button = () => ({ classList: { toggle() {} }, setAttribute(key, value) { this[key] = value } })
+  const rail = button(), check = button()
+  const elements = { 'menu-check': check, 'rail-update-btn': rail, 'update-result': button(), 'update-menu': { matches: () => true } }
+  s.boot = { appVersion: '0.7.1' }
+  s.icons.download = '<svg/>'
+  s.el = id => elements[id]
+  for (const error of [false, true]) {
+    const before = s.requests.length
+    const pending = s.checkForUpdates(true)
+    assert.equal(check['aria-disabled'], 'true')
+    assert.ok(!check.disabled)
+    await s.checkForUpdates(true)
+    assert.equal(s.requests.length, before + 1)
+    if (error) s.requests.at(-1).reject('offline')
+    else s.requests.at(-1).resolve({ updateAvailable: true, latestVersion: '0.7.2' })
+    await pending
+    assert.equal(check['aria-disabled'], 'false')
+    assert.ok(!check.disabled)
+    assert.match(rail['aria-label'], /0\.7\.1.*0\.7\.2/)
+    assert.match(rail.innerHTML, /rail-update-ver.*0\.7\.1.*rail-update-label.*0\.7\.2/)
+  }
+})
+
+test('Later survives reload only for that release and manual checks always give feedback', async () => {
+  const saved = new Map()
+  const storage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) }
+  const first = fixture()
+  first.localStorage = storage
+  first.updateInfo = { latestVersion: '0.7.2' }
+  first.dismissUpdate()
+  const s = fixture()
+  s.localStorage = storage
+  const result = { classList: { toggle() {} } }
+  s.el = id => id === 'update-result' ? result : { matches: () => true }
+  const automatic = s.checkForUpdates(false)
+  s.requests.at(-1).resolve({ updateAvailable: true, latestVersion: '0.7.2' })
+  await automatic
+  assert.equal(s.dismissedVersion, '0.7.2')
+  const retry = s.checkForUpdates(true)
+  s.requests.at(-1).resolve({ updateAvailable: true, latestVersion: '0.7.3' })
+  await retry
+  assert.notEqual(s.dismissedVersion, s.updateInfo.latestVersion)
+  assert.match(result.textContent, /0\.7\.3/)
+  const latest = s.checkForUpdates(true)
+  s.requests.at(-1).resolve({ updateAvailable: false })
+  await latest
+  assert.equal(result.textContent, "You're up to date")
+  const offline = s.checkForUpdates(true)
+  s.requests.at(-1).reject('offline')
+  await offline
+  assert.equal(result.textContent, 'offline')
 })
