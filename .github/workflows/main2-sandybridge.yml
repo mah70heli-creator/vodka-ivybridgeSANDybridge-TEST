@@ -48,7 +48,7 @@ jobs:
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: workspace -> workspace/target
+          workspaces: workspace -> target
 
       - name: Port translator into main2 source
         run: |
@@ -58,14 +58,14 @@ jobs:
 
       - name: Build VODKA main2 with Sandy Bridge baseline
         working-directory: workspace
-        run: cargo build --locked --release -p larp
+        run: cargo build --release -p larp
 
       - name: Test instruction rewriting and loader
         working-directory: workspace
         run: |
-          cargo test --locked --release -p larp ivy_bridge_rewriter -- --test-threads=1
+          cargo test --release -p larp ivy_bridge_rewriter -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Ivy/Sandy Bridge rewriter tests failed.' }
-          cargo test --locked --release -p larp-loader
+          cargo test --release -p larp-loader
           if ($LASTEXITCODE -ne 0) { throw 'Loader tests failed.' }
 
       - name: Package VODKA main2 executable
@@ -90,12 +90,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FORK_REPOSITORY: ${{ github.repository }}
         run: |
-          git -C workspace switch -c vodka-main2-sandybridge
+          git -C workspace switch -C vodka-main2-sandybridge
           git -C workspace config user.name 'github-actions[bot]'
           git -C workspace config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git -C workspace add -A
           git -C workspace commit -m 'Integrate Sandy/Ivy Bridge translator into VODKA main2 v0.8.1'
           git -C workspace remote add fork "https://github.com/$env:FORK_REPOSITORY.git"
           $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
-          git -C workspace -c "http.extraheader=AUTHORIZATION: basic $auth" push fork HEAD:refs/heads/vodka-main2-sandybridge
+          git -C workspace -c "http.extraheader=AUTHORIZATION: basic $auth" push --force fork HEAD:refs/heads/vodka-main2-sandybridge
           if ($LASTEXITCODE -ne 0) { throw 'Could not publish the integrated source branch to this fork.' }
