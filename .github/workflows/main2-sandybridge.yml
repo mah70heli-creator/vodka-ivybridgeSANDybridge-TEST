@@ -40,6 +40,7 @@ jobs:
           repository: skuza-oss/vodka
           ref: da4549a766325faecbd58d7c0b830b1614d2b44b
           path: workspace
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust stable
