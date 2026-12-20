@@ -1,8 +1,6 @@
-name: VODKA Sandy/Ivy Bridge build
+name: Legacy translator-branch build (manual only)
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
