@@ -52,3 +52,4 @@ node_modules/
 /warm-manifest-v2-*.bin
 /blobs/
 /blobs-*/
+/portable/

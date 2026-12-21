@@ -390,6 +390,14 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Translate host-unsupported x86 instructions before any title thread starts.
+    // SAFETY: the executable and initial DLLs are mapped and bound, but not running.
+    unsafe {
+        crate::ivy_bridge::install_image(&exe_name, &image)?;
+        for (name, dll) in &dlls {
+            crate::ivy_bridge::install_image(name, dll)?;
+        }
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -633,6 +641,8 @@ impl LateDlls {
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
                     set_image_path(dll.base(), &self.title_dir.join(name));
+                    // SAFETY: newly mapped and bound; DllMain has not run.
+                    unsafe { crate::ivy_bridge::install_image(name, dll)? };
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());

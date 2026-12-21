@@ -29,6 +29,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true
+iced-x86.workspace = true
 
 [features]
 replay = ["larp-gpu/replay"]
@@ -51,6 +52,9 @@ aftermath = ["larp-hle/aftermath"]
 # Periodically flush LLVM PGO counters during -Cprofile-generate training runs
 # (VODKA exits via TerminateProcess so atexit handlers do not run).
 pgo-flush = []
+
+[dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
 
 [lints]
 workspace = true

@@ -246,6 +246,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "iced-x86",
  "larp-core",
  "larp-game",
  "larp-gpu",
@@ -259,6 +260,7 @@ dependencies = [
  "mimalloc",
  "tracing",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

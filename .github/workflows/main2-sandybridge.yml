@@ -1,0 +1,117 @@
+name: VODKA 0.9.0-rc.4 Sandy/Ivy Bridge integration
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/integrate-main2-sandybridge.ps1'
+      - '.github/workflows/main2-sandybridge.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vodka-0.9.0-rc4-sandybridge-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Integrate and build VODKA v0.9.0-rc.4 for Sandy/Ivy Bridge
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTFLAGS: -C target-cpu=sandybridge
+      VODKA_BUILD_ID: 0.9.0-rc4-sandybridge-${{ github.run_id }}
+    steps:
+      - name: Check out translator source from this fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: translator-source
+          persist-credentials: false
+
+      - name: Check out exact VODKA v0.9.0-rc.4 source snapshot
+        uses: actions/checkout@v4
+        with:
+          repository: skuza-oss/vodka
+          ref: 2c103816123d2fb1e4d79acba11674e3e5d9d4dc
+          path: workspace
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: workspace -> target
+
+      - name: Port translator into VODKA v0.9.0-rc.4 source
+        run: |
+          & "$env:GITHUB_WORKSPACE\translator-source\scripts\integrate-main2-sandybridge.ps1" `
+            -Workspace "$env:GITHUB_WORKSPACE\workspace" `
+            -TranslatorSource "$env:GITHUB_WORKSPACE\translator-source"
+
+      - name: Build VODKA v0.9.0-rc.4 with Sandy Bridge baseline
+        working-directory: workspace
+        run: cargo build --release -p larp
+
+      - name: Test instruction rewriting and loader
+        working-directory: workspace
+        run: |
+          cargo test --release -p larp ivy_bridge_rewriter -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Ivy/Sandy Bridge rewriter tests failed.' }
+          cargo test --release -p larp-loader
+          if ($LASTEXITCODE -ne 0) { throw 'Loader tests failed.' }
+
+      - name: Package the complete VODKA v0.9.0-rc.4 portable build
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'workspace\dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'workspace\target\release\vodka.exe'
+          if (-not (Test-Path $exe)) { throw "Build did not produce $exe" }
+          $upstreamZip = Join-Path $env:GITHUB_WORKSPACE 'workspace\vodka-upstream-win64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/skuza-oss/vodka/releases/download/v0.9.0-rc.4/vodka-win64.zip' -OutFile $upstreamZip
+          $actualHash = (Get-FileHash $upstreamZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = '5de3c4e891f360195c30c3c4aee7449c113c63b140f694f6e9120a0e4d4d2d56'
+          if ($actualHash -ne $expectedHash) { throw "Official VODKA package checksum mismatch: $actualHash" }
+          $packageRoot = Join-Path $env:GITHUB_WORKSPACE 'workspace\portable'
+          if (Test-Path $packageRoot) { Remove-Item -LiteralPath $packageRoot -Recurse -Force }
+          Expand-Archive -LiteralPath $upstreamZip -DestinationPath $packageRoot -Force
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $packageRoot 'vodka.exe') -Force
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $dist 'vodka.exe') -Force
+          Remove-Item -LiteralPath $upstreamZip -Force
+          $packageFiles = Join-Path $packageRoot '*'
+          $packageOut = Join-Path $dist 'vodka-0.9.0-rc4-sandybridge-win64.zip'
+          Compress-Archive -Path $packageFiles -DestinationPath $packageOut -CompressionLevel Optimal -Force
+          Get-FileHash $packageOut -Algorithm SHA256 | Format-List
+
+      - name: Upload integrated executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-0.9.0-rc4-sandybridge-win64
+          path: workspace/dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish integrated VODKA v0.9.0-rc.4 source branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK_REPOSITORY: ${{ github.repository }}
+        run: |
+          $portable = Join-Path $env:GITHUB_WORKSPACE 'workspace\portable'
+          if (Test-Path $portable) { Remove-Item -LiteralPath $portable -Recurse -Force }
+          git -C workspace switch -C vodka-0.9.0-rc4-sandybridge
+          git -C workspace config user.name 'github-actions[bot]'
+          git -C workspace config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C workspace add -A
+          git -C workspace commit -m 'Integrate Sandy/Ivy Bridge translator into VODKA v0.9.0-rc.4'
+          git -C workspace remote add fork "https://github.com/$env:FORK_REPOSITORY.git"
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git -C workspace -c "http.extraheader=AUTHORIZATION: basic $auth" push --force fork HEAD:refs/heads/vodka-0.9.0-rc4-sandybridge
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the integrated source branch to this fork.' }
