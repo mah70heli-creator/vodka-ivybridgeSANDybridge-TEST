@@ -95,7 +95,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: vodka-0.9.0-rc4-sandybridge-win64
-          path: workspace/dist/vodka-main3-sandybridge-win64.zip
+          path: workspace/dist/*
           if-no-files-found: error
           retention-days: 14
 
@@ -104,12 +104,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FORK_REPOSITORY: ${{ github.repository }}
         run: |
-          git -C workspace switch -C vodka-main3-sandybridge
+          git -C workspace switch -C vodka-0.9.0-rc4-sandybridge
           git -C workspace config user.name 'github-actions[bot]'
           git -C workspace config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git -C workspace add -A
           git -C workspace commit -m 'Integrate Sandy/Ivy Bridge translator into VODKA v0.9.0-rc.4'
           git -C workspace remote add fork "https://github.com/$env:FORK_REPOSITORY.git"
           $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
-          git -C workspace -c "http.extraheader=AUTHORIZATION: basic $auth" push --force fork HEAD:refs/heads/vodka-main3-sandybridge
+          git -C workspace -c "http.extraheader=AUTHORIZATION: basic $auth" push --force fork HEAD:refs/heads/vodka-0.9.0-rc4-sandybridge
           if ($LASTEXITCODE -ne 0) { throw 'Could not publish the integrated source branch to this fork.' }
