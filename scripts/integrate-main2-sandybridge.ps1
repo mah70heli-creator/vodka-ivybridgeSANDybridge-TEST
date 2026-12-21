@@ -81,4 +81,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Workspace '.github/workflo
 New-Item -ItemType Directory -Force -Path (Join-Path $Workspace 'scripts') | Out-Null
 Copy-Item (Join-Path $TranslatorSource 'scripts/integrate-main2-sandybridge.ps1') (Join-Path $Workspace 'scripts/integrate-main2-sandybridge.ps1') -Force
 Copy-Item (Join-Path $TranslatorSource '.github/workflows/main2-sandybridge.yml') (Join-Path $Workspace '.github/workflows/main2-sandybridge.yml') -Force
+$ignorePath = Join-Path $Workspace '.gitignore'
+$ignoreText = [System.IO.File]::ReadAllText($ignorePath)
+if ($ignoreText -notmatch '(?m)^/portable/
+) {
+    [System.IO.File]::WriteAllText($ignorePath, $ignoreText.TrimEnd() + $nl + '/portable/' + $nl, [System.Text.UTF8Encoding]::new($false))
+}
+
 Write-Host 'Integrated Ivy/Sandy Bridge rewriting, F16C lowering, trampolines, UD2 fallback, and eager/late DLL translation.'
