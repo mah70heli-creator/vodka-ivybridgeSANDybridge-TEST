@@ -83,8 +83,7 @@ Copy-Item (Join-Path $TranslatorSource 'scripts/integrate-main2-sandybridge.ps1'
 Copy-Item (Join-Path $TranslatorSource '.github/workflows/main2-sandybridge.yml') (Join-Path $Workspace '.github/workflows/main2-sandybridge.yml') -Force
 $ignorePath = Join-Path $Workspace '.gitignore'
 $ignoreText = [System.IO.File]::ReadAllText($ignorePath)
-if ($ignoreText -notmatch '(?m)^/portable/
-) {
+if (-not $ignoreText.Contains('/portable/')) {
     [System.IO.File]::WriteAllText($ignorePath, $ignoreText.TrimEnd() + $nl + '/portable/' + $nl, [System.Text.UTF8Encoding]::new($false))
 }
 
