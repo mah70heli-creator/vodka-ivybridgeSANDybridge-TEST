@@ -104,6 +104,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FORK_REPOSITORY: ${{ github.repository }}
         run: |
+          $portable = Join-Path $env:GITHUB_WORKSPACE 'workspace\portable'
+          if (Test-Path $portable) { Remove-Item -LiteralPath $portable -Recurse -Force }
           git -C workspace switch -C vodka-0.9.0-rc4-sandybridge
           git -C workspace config user.name 'github-actions[bot]'
           git -C workspace config user.email '41898282+github-actions[bot]@users.noreply.github.com'
