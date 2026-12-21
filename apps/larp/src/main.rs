@@ -11,6 +11,8 @@ mod first_person_fov;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod ivy_bridge;
+mod ivy_bridge_rewriter;
 mod mips;
 mod mods;
 mod pieces;
