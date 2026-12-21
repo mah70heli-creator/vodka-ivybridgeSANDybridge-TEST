@@ -4,8 +4,8 @@ on:
   push:
     branches: [main]
     paths:
-      - 'scripts/integrate-main3-sandybridge.ps1'
-      - '.github/workflows/main3-sandybridge.yml'
+      - 'scripts/integrate-main2-sandybridge.ps1'
+      - '.github/workflows/main2-sandybridge.yml'
   workflow_dispatch:
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
           path: translator-source
           persist-credentials: false
 
-      - name: Check out exact VODKA main2 snapshot (v0.8.1)
+      - name: Check out exact VODKA main(3) snapshot (v0.8.1)
         uses: actions/checkout@v4
         with:
           repository: skuza-oss/vodka
@@ -51,13 +51,13 @@ jobs:
         with:
           workspaces: workspace -> target
 
-      - name: Port translator into main2 source
+      - name: Port translator into the uploaded main(3) source
         run: |
-          & "$env:GITHUB_WORKSPACE\translator-source\scripts\integrate-main3-sandybridge.ps1" `
+          & "$env:GITHUB_WORKSPACE\translator-source\scripts\integrate-main2-sandybridge.ps1" `
             -Workspace "$env:GITHUB_WORKSPACE\workspace" `
             -TranslatorSource "$env:GITHUB_WORKSPACE\translator-source"
 
-      - name: Build VODKA main2 with Sandy Bridge baseline
+      - name: Build uploaded VODKA main(3) with Sandy Bridge baseline
         working-directory: workspace
         run: cargo build --release -p larp
 
@@ -69,7 +69,7 @@ jobs:
           cargo test --release -p larp-loader
           if ($LASTEXITCODE -ne 0) { throw 'Loader tests failed.' }
 
-      - name: Package VODKA main2 executable
+      - name: Package VODKA main(3) executable
         run: |
           $dist = Join-Path $env:GITHUB_WORKSPACE 'workspace\dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
@@ -86,7 +86,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish integrated main2 source branch
+      - name: Publish integrated main(3) source branch
         env:
           GH_TOKEN: ${{ github.token }}
           FORK_REPOSITORY: ${{ github.repository }}
