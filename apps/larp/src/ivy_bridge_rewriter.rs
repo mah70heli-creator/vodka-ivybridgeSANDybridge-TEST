@@ -891,8 +891,12 @@ fn coalesce_trampoline_tail(
     chain: &mut Vec<Instruction>,
     total_unsup: &mut usize,
 ) -> usize {
-    const MAX_BRIDGE: usize = 3;
-    const MAX_CHAIN_INSNS: usize = 24;
+    // Sandy Bridge has a small BTB and front-end; absorb a few more safe,
+    // straight-line instructions between translated ops to reduce taken JMPs.
+    // These bounds only affect basic-block-local coalescing; branch targets,
+    // control-flow instructions, VSIB and unsupported non-translatable ops stop it.
+    const MAX_BRIDGE: usize = 5;
+    const MAX_CHAIN_INSNS: usize = 32;
 
     let mut end_idx = start_end_idx;
     let mut pending: Vec<(usize, Instruction, bool)> = Vec::with_capacity(MAX_BRIDGE);
